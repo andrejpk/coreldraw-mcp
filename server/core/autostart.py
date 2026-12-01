@@ -18,6 +18,7 @@ The pure parts (``exe_from_command``, ``registered_exe``, ``classify_windows``) 
 they are tested on any platform.
 """
 
+import ctypes
 import ntpath
 import os
 import re
@@ -188,7 +189,8 @@ def session_shell():
     session = this_session()
     if session == 0:
         return "this bridge runs in session 0 (a service), which has no desktop for CorelDRAW"
-    shell = win32gui.GetShellWindow()
+    # pywin32 has no GetShellWindow; user32's own: the desktop's shell window, of this bridge's desktop.
+    shell = ctypes.windll.user32.GetShellWindow()
     if not shell:
         return f"this bridge's desktop (session {session}) has no shell window"
     owner = win32process.GetWindowThreadProcessId(shell)[1]
