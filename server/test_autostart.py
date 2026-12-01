@@ -52,11 +52,13 @@ class RegisteredExeTests(unittest.TestCase):
         self.assertEqual(registered_exe("CorelDRAW.Application", read), (EXE, None))
 
     def test_says_why_when_it_cannot_resolve(self):
-        # Absent keys: an answer, and a reason to read the other view.
+        # No CLSID key: an answer, and a reason to read the other view.
         self.assertIn("not registered", registered_exe("CorelDRAW.Application", registry({}))[1])
-        self.assertIn("no LocalServer32", registered_exe(
-            "CorelDRAW.Application", registry({"CorelDRAW.Application\\CLSID": CLSID}))[1])
         # Present but unusable: raised, never a reason to read another view.
+        with self.assertRaisesRegex(autostart.InvalidRegistrationError, "no LocalServer32"):
+            registered_exe("CorelDRAW.Application", registry({"CorelDRAW.Application\\CLSID": CLSID}))
+        with self.assertRaisesRegex(autostart.InvalidRegistrationError, "not a CLSID"):
+            registered_exe("CorelDRAW.Application", registry({"CorelDRAW.Application\\CLSID": ""}))
         with self.assertRaisesRegex(autostart.InvalidRegistrationError, "not a CLSID"):
             registered_exe("CorelDRAW.Application", registry({"CorelDRAW.Application\\CLSID": "not a guid"}))
         with self.assertRaisesRegex(autostart.InvalidRegistrationError, "local drive"):
@@ -88,17 +90,22 @@ class RegisteredExeInViewsTests(unittest.TestCase):
         self.assertEqual(autostart.registered_exe_in_views("CorelDRAW.Application", read), (EXE, None))
 
     def test_never_mixes_the_views(self):
-        # 64-bit names another class with no server; 32-bit has a whole chain of its own.
+        # 64-bit names a class whose server is only in the 32-bit view: unusable, not completed from 32-bit.
         read = views({
-            "64-bit": {"CorelDRAW.Application\\CLSID": OTHER, f"CLSID\\{CLSID}\\LocalServer32": COMMAND},
+            "64-bit": {"CorelDRAW.Application\\CLSID": OTHER},
+            "32-bit": {**CHAIN, f"CLSID\\{OTHER}\\LocalServer32": COMMAND},
+        })
+        with self.assertRaisesRegex(autostart.InvalidRegistrationError, "no LocalServer32"):
+            autostart.registered_exe_in_views("CorelDRAW.Application", read)
+
+    def test_a_blank_64_bit_local_server_never_falls_back(self):
+        # The key is there with no value (""), not absent (None): no older 32-bit registration stands in.
+        read = views({
+            "64-bit": {"CorelDRAW.Application\\CLSID": CLSID, f"CLSID\\{CLSID}\\LocalServer32": ""},
             "32-bit": CHAIN,
         })
-        self.assertEqual(autostart.registered_exe_in_views("CorelDRAW.Application", read), (EXE, None))
-        only_64 = views({"64-bit": {"CorelDRAW.Application\\CLSID": OTHER}, "32-bit": {
-            f"CLSID\\{OTHER}\\LocalServer32": COMMAND}})
-        exe, why = autostart.registered_exe_in_views("CorelDRAW.Application", only_64)
-        self.assertIsNone(exe)
-        self.assertIn("no LocalServer32", why)
+        with self.assertRaisesRegex(autostart.InvalidRegistrationError, "no LocalServer32"):
+            autostart.registered_exe_in_views("CorelDRAW.Application", read)
 
     def test_a_64_bit_registration_naming_no_usable_program_never_falls_back(self):
         # An older 32-bit registration must not stand in for a broken 64-bit one.
@@ -120,9 +127,11 @@ class LaunchMarkerTests(unittest.TestCase):
         self.local = tempfile.TemporaryDirectory()
         self.addCleanup(self.local.cleanup)
         self.now = 1000.0  # Seconds of uptime.
+        self.boot = 1_796_000_000.0  # When this boot started, wall clock.
         self.session = 1
         for target in (patch.dict(os.environ, {"LOCALAPPDATA": self.local.name}),
                        patch.object(autostart, "uptime", lambda: self.now),
+                       patch.object(autostart, "wall_clock", lambda: self.boot + self.now),
                        patch.object(autostart, "this_session", lambda: self.session)):
             target.start()
             self.addCleanup(target.stop)
@@ -157,7 +166,7 @@ class LaunchMarkerTests(unittest.TestCase):
             autostart.mark_launch_requested()
             self.now += 5
             autostart.mark_launch_requested()
-        self.assertEqual(written, [("1000.0", False), ("1005.0", True)])
+        self.assertEqual(written, [("1796000000.000 1000.000", False), ("1796000000.000 1005.000", True)])
         self.assertEqual(os.listdir(os.path.dirname(autostart.marker_path())), ["launch-requested-1"])
 
     def test_a_cleared_or_unreadable_marker_is_no_request(self):
@@ -171,7 +180,27 @@ class LaunchMarkerTests(unittest.TestCase):
 
     def test_a_marker_from_before_a_reboot_is_no_request(self):
         autostart.mark_launch_requested()
+        self.boot += 3600
         self.now = 20.0  # Uptime starts again after a reboot.
+        self.assertIsNone(autostart.launch_pending())
+
+    def test_a_marker_from_another_boot_is_no_request_even_at_a_later_uptime(self):
+        # Written at 40 s of uptime; read at 55 s of the next boot, in the same session number.
+        self.now = 40.0
+        autostart.mark_launch_requested()
+        self.boot += 600
+        self.now = 55.0
+        self.assertIsNone(autostart.launch_pending())
+        # The same boot: pending, and a wall-clock correction within the tolerance changes nothing.
+        self.boot -= 600
+        self.assertEqual(autostart.launch_pending(), 15)
+        self.boot += 1.5
+        self.assertEqual(autostart.launch_pending(), 15)
+
+    def test_an_old_form_record_is_no_request(self):
+        os.makedirs(os.path.dirname(autostart.marker_path()))
+        with open(autostart.marker_path(), "w", encoding="utf-8") as file:
+            file.write("990.0")  # Uptime only, no boot.
         self.assertIsNone(autostart.launch_pending())
 
 

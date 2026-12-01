@@ -482,7 +482,8 @@ class CorelDrawConnection:
                 if not self.config.autostart:
                     return None  # The attach reports not_running.
                 if not os.path.isfile(exe):
-                    return _failed("not_running", f"CorelDRAW's registered program is missing: {exe}")
+                    return _failed("unavailable", f"CorelDRAW's registered program is missing: {exe}. Repair or "
+                                   "reinstall CorelDRAW.")
                 why_not = autostart.session_shell()
                 if why_not is not None:
                     return _failed("not_running", f"CorelDRAW is not running and cannot be started here: {why_not}. "

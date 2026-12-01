@@ -245,6 +245,7 @@ class BridgeTests(unittest.TestCase):
             patch.object(connection, "_monotonic", clock.monotonic),
             patch.object(connection, "_sleep", clock.sleep),
             patch.object(autostart, "uptime", clock.monotonic),
+            patch.object(autostart, "wall_clock", lambda: 1_796_000_000.0 + clock.now),
             patch.object(autostart, "this_session", return_value=1),
             patch.dict(connection.os.environ, {"LOCALAPPDATA": local.name}),
             patch.object(autostart, "registered_program",
@@ -401,6 +402,16 @@ class BridgeTests(unittest.TestCase):
             status = bridge.probe()
         self.assertEqual(status["state"], "unavailable")
         self.assertIn("local drive", status["error"])
+        launch.assert_not_called()
+
+    def test_a_registered_program_that_was_deleted_is_unavailable(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        _, launch, _ = self._ensure_patches(bridge, processes=[None], windows=[])
+        with patch.object(connection.os.path, "isfile", return_value=False):
+            status = bridge.probe()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("missing", status["error"])
         launch.assert_not_called()
 
     def test_a_registry_read_that_is_refused_is_unavailable(self):

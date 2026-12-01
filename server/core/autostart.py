@@ -70,22 +70,23 @@ class InvalidRegistrationError(Exception):
 def registered_exe(prog_id, read):
     """(program, None) for the ProgID's registered local server, or (None, why not), read in one registry view.
 
-    ``read(path)`` returns the default value of ``HKEY_CLASSES_ROOT\\<path>``, or None when the key is missing; any
-    other failure (access denied) raises, and so does a registration whose server names no usable program
-    (``InvalidRegistrationError``).
+    ``read(path)`` returns the default value of ``HKEY_CLASSES_ROOT\\<path>`` ("" when the key exists with no value),
+    or None when the key does not exist; any other failure (access denied) raises. Only a ProgID with no CLSID key
+    is "not registered" here (another view may have it); a registration that is there but names no usable class or
+    program raises ``InvalidRegistrationError``.
     """
     clsid = read(rf"{prog_id}\CLSID")
-    if not clsid:
+    if clsid is None:
         current = read(rf"{prog_id}\CurVer")
         if current and current != prog_id:
             clsid = read(rf"{current}\CLSID")
-    if not clsid:
+    if clsid is None:
         return None, f"{prog_id} is not registered (no CLSID)"
     if not _GUID.match(clsid.strip()):
-        raise InvalidRegistrationError(f"{prog_id}'s CLSID is not a CLSID: {clsid}")
+        raise InvalidRegistrationError(f"{prog_id}'s CLSID is not a CLSID: {clsid!r}")
     command = read(rf"CLSID\{clsid.strip()}\LocalServer32")
     if not command:
-        return None, f"{prog_id}'s class {clsid.strip()} has no LocalServer32"
+        raise InvalidRegistrationError(f"{prog_id}'s class {clsid.strip()} names no LocalServer32 program")
     exe = exe_from_command(command)
     if exe is None:
         raise InvalidRegistrationError(f"{prog_id}'s LocalServer32 names no program on a local drive: {command}")
@@ -97,9 +98,10 @@ VIEWS = ("64-bit", "32-bit")
 
 
 def registered_exe_in_views(prog_id, read_view):
-    """``registered_exe`` with the whole chain read in the 64-bit view, or, only when a key of it is absent there, in
-    the 32-bit view; never mixed. A 64-bit registration that names an unusable program raises rather than falling
-    back to an older 32-bit one. ``read_view(view, path)`` reads one value of one view (None when absent)."""
+    """``registered_exe`` with the whole chain read in the 64-bit view, or, only when the ProgID's CLSID key does not
+    exist there, in the 32-bit view; never mixed. A 64-bit registration that is there but unusable (blank, or naming
+    no program) raises rather than falling back to an older 32-bit one. ``read_view(view, path)`` reads one value
+    of one view (None when the key does not exist)."""
     why = None
     for view in VIEWS:
         exe, problem = registered_exe(prog_id, lambda path, view=view: read_view(view, path))
@@ -137,17 +139,22 @@ def classify_windows(windows, main_class=DEFAULT_MAIN_WINDOW_CLASS):
 
 
 def read_classes_root(view, path):
-    """The default value of HKEY_CLASSES_ROOT\\<path> in one view, or None when it is missing. Access denied, or any
-    other failure, raises: it is the caller's ``unavailable``, never a reason to read another view."""
+    """The default value of HKEY_CLASSES_ROOT\\<path> in one view: None when the key does not exist, "" when it
+    exists with no usable value. Access denied, or any other failure, raises: it is the caller's ``unavailable``,
+    never a reason to read another view."""
     flag = winreg.KEY_WOW64_64KEY if view == "64-bit" else winreg.KEY_WOW64_32KEY
     try:
-        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, path, 0, winreg.KEY_READ | flag) as key:
-            value, kind = winreg.QueryValueEx(key, "")
+        key = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, path, 0, winreg.KEY_READ | flag)
     except FileNotFoundError:
         return None
+    with key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "")
+        except FileNotFoundError:
+            return ""
     if kind == winreg.REG_EXPAND_SZ:
         value = os.path.expandvars(value)
-    return value if isinstance(value, str) and value else None
+    return value if isinstance(value, str) else ""
 
 
 def registered_program(prog_id):
@@ -222,9 +229,21 @@ def session_shell():
 LAUNCH_GRACE = 90.0
 
 
+#: How far two readings of the machine's boot time may differ and still be the same boot.
+BOOT_TOLERANCE = 2.0
+#: The wall clock a boot time is worked out from (tests replace it).
+wall_clock = time.time
+
+
+def boot_time():
+    """When this machine started, in wall-clock seconds (the wall clock less the uptime): which boot a record is
+    from. A clock change moves it, so it is compared within BOOT_TOLERANCE."""
+    return wall_clock() - uptime()
+
+
 def uptime():
     """Seconds since this machine started (GetTickCount64): the same in every process, and unmoved by clock
-    changes, so a marker from before a reboot reads as newer than now and is ignored."""
+    changes; which boot it counts from is ``boot_time``."""
     if sys.platform == "win32":
         ticks = ctypes.windll.kernel32.GetTickCount64
         ticks.restype = ctypes.c_uint64
@@ -240,12 +259,14 @@ def marker_path(session=None):
 
 
 def launch_requested_at():
-    """The uptime at which a client of this session last asked for CorelDRAW to start, or None."""
+    """The uptime at which a client of this session last asked for CorelDRAW to start in this boot, or None. The
+    record is ``<boot time> <uptime>``: a record from another boot, or in another form, is none."""
     try:
         with open(marker_path(), encoding="utf-8") as file:
-            return float(file.read().strip())
+            boot, at = (float(part) for part in file.read().split())
     except (OSError, ValueError):
         return None
+    return at if abs(boot - boot_time()) <= BOOT_TOLERANCE else None
 
 
 def mark_launch_requested():
@@ -253,8 +274,9 @@ def mark_launch_requested():
     path = marker_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     temporary = f"{path}.{os.getpid()}.tmp"
+    now = uptime()
     with open(temporary, "w", encoding="utf-8") as file:
-        file.write(repr(uptime()))
+        file.write(f"{wall_clock() - now:.3f} {now:.3f}")
     os.replace(temporary, path)
 
 
@@ -268,7 +290,7 @@ def clear_launch_requested():
 
 def launch_pending():
     """Seconds since a start was asked for in this session, while that is within LAUNCH_GRACE; else None (none, too
-    old, or from before a reboot)."""
+    old, or from another boot)."""
     at = launch_requested_at()
     if at is None:
         return None
