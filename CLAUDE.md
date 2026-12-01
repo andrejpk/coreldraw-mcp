@@ -6,7 +6,7 @@
 
 - **所有 COM 调用仅 Windows 有效**。macOS 只能做语法检查（AST parse + import 不含 COM 的模块）
 - **Python 必须是 64-bit**（`pywin32` 与 CorelDRAW 位数必须一致，32-bit Python 会导致 COM 调用静默失败）
-- **会话中没有运行 CorelDRAW 时，调用会按 ProgID 的 COM 注册（CLSID 的 `LocalServer32`，64/32 位注册表视图，跟随 `CurVer`，只接受完整路径）经 `%SystemRoot%\explorer.exe` 启动它**，启动期间持有命名互斥体 `Local\CorelDRAW-MCP-Start`。调用最多等 10 秒（`COREL_CORELDRAW_START_WAIT`，计入操作的 60 秒期限），否则返回 `starting`；主窗口（类名 `CorelDRAW<版本>`）被对话框挡住返回 `blocked`（带标题）；session 0 或没有桌面外壳时不启动，返回 `not_running`。`COREL_CORELDRAW_AUTOSTART=0` 关闭
+- **会话中没有运行 CorelDRAW 时，调用会按 ProgID 的 COM 注册（CLSID 的 `LocalServer32`，跟随 `CurVer`，整条链先读 64 位视图、键缺失时再读 32 位视图，只接受本地盘符路径）经 `%SystemRoot%\explorer.exe` 启动它**：持有命名互斥体 `Local\CorelDRAW-MCP-Start`，并记录启动请求（`%LOCALAPPDATA%\coreldraw-mcp\launch-requested`，90 秒内其他客户端只等待、不再启动）。调用最多等 10 秒（`COREL_CORELDRAW_START_WAIT`），否则返回 `starting`；整个调用（等待、排队、读操作中断宽限）不超过 60 秒。主窗口（类名 `CorelDRAW<版本>`）被对话框挡住返回 `blocked`（带标题）；没有本用户的桌面外壳窗口（session 0 等）时不启动，返回 `not_running`。`COREL_CORELDRAW_AUTOSTART=0` 关闭
 
 ## 入口与运行方式
 

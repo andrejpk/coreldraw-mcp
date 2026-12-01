@@ -3,14 +3,16 @@
 The bridge starts CorelDRAW when a call finds none running for its user in its Windows session
 (``CorelDrawConnection.ensure_running``). This module holds the parts of that which read the system:
 
-* which program: the ProgID's CLSID (following ``CurVer``), then that class's ``LocalServer32``, read in the
-  64-bit and then the 32-bit registry view; never a hard-coded path, and only a fully qualified one;
+* which program: the ProgID's CLSID (following ``CurVer``), then that class's ``LocalServer32``, the whole chain
+  read in the 64-bit registry view, or in the 32-bit one when a key is missing there; never a hard-coded path,
+  and only a local drive-letter one (a share that does not answer must not hang a call);
 * whether it runs for our user in our session, and whether its main window is ready, still starting, or blocked
   by a dialog (the main window is told by its window class, so a standalone sign-in dialog is not mistaken for it);
 * starting it through the session's own Explorer (``%SystemRoot%\\explorer.exe``), as from the Start menu, so it is
-  not our child; never in a session without a desktop shell;
-* ``START_MUTEX``, held from the check until the started process is visible, so two bridges (or Relay's runner
-  probe, which takes the same mutex) never both start it.
+  not our child; only when our desktop has a shell window of our own user;
+* ``START_MUTEX``, held while a client checks and starts it, and a launch marker (``launch_requested_at``): a start
+  requested in the last ``LAUNCH_GRACE`` seconds is waited for, never requested again, however long Explorer
+  takes to create the process.
 
 The pure parts (``exe_from_command``, ``registered_exe``, ``classify_windows``) take their inputs as arguments, so
 they are tested on any platform.
@@ -49,22 +51,22 @@ _EXE = re.compile(r'^\s*"([^"]+\.exe)"|^\s*(.+?\.exe)(?:\s|$)', re.IGNORECASE)
 
 
 def exe_from_command(command, expand=os.path.expandvars):
-    """The program a LocalServer32 command names, normalized, or None unless it is a fully qualified .exe path."""
+    """The program a LocalServer32 command names, normalized, or None unless it is a .exe on a local drive letter
+    ("C:\\..."): not relative, drive-relative or root-relative, and not on a share (\\\\server\\...)."""
     match = _EXE.match(command or "")
     if not match:
         return None
     path = expand(match.group(1) or match.group(2))
-    drive, _ = ntpath.splitdrive(path)
-    # "C:\..." or "\\server\share\...": not "C:foo.exe", "\foo.exe" or "foo.exe".
-    if not drive or not ntpath.isabs(path):
+    if not re.match(r"^[A-Za-z]:\\", path):
         return None
     return ntpath.normcase(ntpath.normpath(path))
 
 
 def registered_exe(prog_id, read):
-    """(program, None) for the ProgID's registered local server, or (None, why not).
+    """(program, None) for the ProgID's registered local server, or (None, why not), read in one registry view.
 
-    ``read(path)`` returns the default value of ``HKEY_CLASSES_ROOT\\<path>``, or None.
+    ``read(path)`` returns the default value of ``HKEY_CLASSES_ROOT\\<path>``, or None when the key is missing; any
+    other failure (access denied) raises.
     """
     clsid = read(rf"{prog_id}\CLSID")
     if not clsid:
@@ -78,8 +80,24 @@ def registered_exe(prog_id, read):
         return None, f"{prog_id}'s class {clsid.strip()} has no LocalServer32"
     exe = exe_from_command(command)
     if exe is None:
-        return None, f"{prog_id}'s LocalServer32 names no fully qualified program: {command}"
+        return None, f"{prog_id}'s LocalServer32 names no program on a local drive: {command}"
     return exe, None
+
+
+#: The registry views, in the order they are read.
+VIEWS = ("64-bit", "32-bit")
+
+
+def registered_exe_in_views(prog_id, read_view):
+    """``registered_exe`` with the whole chain read in the 64-bit view, or, when a key of it is missing there, in the
+    32-bit view; never mixed. ``read_view(view, path)`` reads one value of one view (None when missing)."""
+    why = None
+    for view in VIEWS:
+        exe, problem = registered_exe(prog_id, lambda path, view=view: read_view(view, path))
+        if exe is not None:
+            return exe, None
+        why = why or problem
+    return None, why
 
 
 @dataclass(frozen=True)
@@ -109,19 +127,23 @@ def classify_windows(windows, main_class=DEFAULT_MAIN_WINDOW_CLASS):
 # -- Windows ------------------------------------------------------------------------------------------------------
 
 
-def read_classes_root(path):
-    """The default value of HKEY_CLASSES_ROOT\\<path> in the 64-bit view, else the 32-bit one, or None."""
-    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-        try:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, path, 0, winreg.KEY_READ | view) as key:
-                value, kind = winreg.QueryValueEx(key, "")
-        except OSError:
-            continue
-        if kind == winreg.REG_EXPAND_SZ:
-            value = os.path.expandvars(value)
-        if isinstance(value, str) and value:
-            return value
-    return None
+def read_classes_root(view, path):
+    """The default value of HKEY_CLASSES_ROOT\\<path> in one view, or None when it is missing. Access denied, or any
+    other failure, raises: it is the caller's ``unavailable``, never a reason to read another view."""
+    flag = winreg.KEY_WOW64_64KEY if view == "64-bit" else winreg.KEY_WOW64_32KEY
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, path, 0, winreg.KEY_READ | flag) as key:
+            value, kind = winreg.QueryValueEx(key, "")
+    except FileNotFoundError:
+        return None
+    if kind == winreg.REG_EXPAND_SZ:
+        value = os.path.expandvars(value)
+    return value if isinstance(value, str) and value else None
+
+
+def registered_program(prog_id):
+    """The ProgID's registered program on this machine: (program, None) or (None, why not)."""
+    return registered_exe_in_views(prog_id, read_classes_root)
 
 
 def this_session():
@@ -161,20 +183,69 @@ def system_explorer():
 
 
 def session_shell():
-    """Why CorelDRAW cannot be started here (no interactive session, no desktop shell), or None."""
+    """Why CorelDRAW cannot be started here, or None: our desktop must have a shell window (Explorer's desktop), and
+    it must be our own user's, not a folder window's process or another user's shell in this session."""
     session = this_session()
     if session == 0:
         return "this bridge runs in session 0 (a service), which has no desktop for CorelDRAW"
-    shell = ntpath.normcase(system_explorer())
-    for process in psutil.process_iter(["name"]):
-        try:
-            if ((process.info["name"] or "").casefold() == "explorer.exe"
-                    and ntpath.normcase(process.exe()) == shell
-                    and win32ts.ProcessIdToSessionId(process.pid) == session):
-                return None
-        except (psutil.Error, OSError):
-            continue
-    return f"no desktop shell (Explorer) runs in this bridge's session {session}"
+    shell = win32gui.GetShellWindow()
+    if not shell:
+        return f"this bridge's desktop (session {session}) has no shell window"
+    owner = win32process.GetWindowThreadProcessId(shell)[1]
+    try:
+        theirs = psutil.Process(owner).username().casefold()
+        ours = psutil.Process(os.getpid()).username().casefold()
+    except psutil.Error as exc:
+        return f"the desktop shell's process cannot be read: {exc}"
+    if theirs != ours:
+        return f"the desktop shell belongs to {theirs}, not to this bridge's user {ours}"
+    return None
+
+
+#: How long a requested start is waited for before another may be requested.
+LAUNCH_GRACE = 90.0
+#: The wall clock the marker is stamped with (tests replace it).
+wall_clock = time.time
+
+
+def marker_path():
+    """Where a client records that it asked for CorelDRAW to start: one file per user, beside its other state."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "coreldraw-mcp", "launch-requested")
+
+
+def launch_requested_at():
+    """When a client last asked for CorelDRAW to start (wall-clock seconds), or None."""
+    try:
+        with open(marker_path(), encoding="utf-8") as file:
+            return float(file.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def mark_launch_requested():
+    """Records that a start was asked for now; held under START_MUTEX."""
+    path = marker_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(repr(wall_clock()))
+
+
+def clear_launch_requested():
+    """Forgets a start that could not be asked for."""
+    try:
+        os.remove(marker_path())
+    except FileNotFoundError:
+        pass
+
+
+def launch_pending():
+    """Seconds since a start was asked for, while that is within LAUNCH_GRACE; else None."""
+    at = launch_requested_at()
+    if at is None:
+        return None
+    since = wall_clock() - at
+    return since if 0 <= since < LAUNCH_GRACE else None
 
 
 def launch(exe):

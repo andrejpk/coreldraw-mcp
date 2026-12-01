@@ -1,6 +1,9 @@
 """The parts of starting CorelDRAW that read no system state: the registered program and the window check."""
 
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from core import autostart
 from core.autostart import Window, classify_windows, exe_from_command, registered_exe
@@ -26,12 +29,11 @@ class ExeFromCommandTests(unittest.TestCase):
         self.assertEqual(exe_from_command('"%ProgramFiles%\\Corel\\CorelDRW.exe"', expand),
                          "c:\\program files\\corel\\coreldrw.exe")
 
-    def test_accepts_a_unc_path(self):
-        self.assertEqual(exe_from_command('"\\\\server\\apps\\CorelDRW.exe"'), "\\\\server\\apps\\coreldrw.exe")
-
-    def test_refuses_anything_not_fully_qualified(self):
+    def test_refuses_anything_but_a_local_drive_letter_path(self):
+        # A share that does not answer must not hang a call: no UNC paths.
         for command in ("CorelDRW.exe /Automation", '"Corel\\CorelDRW.exe"', "\\Corel\\CorelDRW.exe",
-                        "C:CorelDRW.exe", "", None, '"C:\\Corel\\CorelDRW.dll"'):
+                        "C:CorelDRW.exe", "", None, '"C:\\Corel\\CorelDRW.dll"',
+                        '"\\\\server\\apps\\CorelDRW.exe"', "\\\\?\\C:\\Corel\\CorelDRW.exe"):
             self.assertIsNone(exe_from_command(command), command)
 
 
@@ -57,7 +59,83 @@ class RegisteredExeTests(unittest.TestCase):
         exe, why = registered_exe("CorelDRAW.Application", registry({
             "CorelDRAW.Application\\CLSID": CLSID, f"CLSID\\{CLSID}\\LocalServer32": "CorelDRW.exe"}))
         self.assertIsNone(exe)
-        self.assertIn("fully qualified", why)
+        self.assertIn("local drive", why)
+
+
+def views(values_by_view):
+    """A per-view reader: ``values_by_view[view]`` maps paths to values or to an exception to raise."""
+    def read(view, path):
+        value = values_by_view.get(view, {}).get(path)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    return read
+
+
+CHAIN = {"CorelDRAW.Application\\CLSID": CLSID, f"CLSID\\{CLSID}\\LocalServer32": COMMAND}
+OTHER = "{F3150002-2C6D-4630-B100-8F6EE502AF96}"
+
+
+class RegisteredExeInViewsTests(unittest.TestCase):
+    def test_reads_the_64_bit_view(self):
+        read = views({"64-bit": CHAIN, "32-bit": {}})
+        self.assertEqual(autostart.registered_exe_in_views("CorelDRAW.Application", read), (EXE, None))
+
+    def test_falls_back_to_the_32_bit_view_when_a_key_is_missing(self):
+        read = views({"64-bit": {}, "32-bit": CHAIN})
+        self.assertEqual(autostart.registered_exe_in_views("CorelDRAW.Application", read), (EXE, None))
+
+    def test_never_mixes_the_views(self):
+        # 64-bit names another class with no server; 32-bit has a whole chain of its own.
+        read = views({
+            "64-bit": {"CorelDRAW.Application\\CLSID": OTHER, f"CLSID\\{CLSID}\\LocalServer32": COMMAND},
+            "32-bit": CHAIN,
+        })
+        self.assertEqual(autostart.registered_exe_in_views("CorelDRAW.Application", read), (EXE, None))
+        only_64 = views({"64-bit": {"CorelDRAW.Application\\CLSID": OTHER}, "32-bit": {
+            f"CLSID\\{OTHER}\\LocalServer32": COMMAND}})
+        exe, why = autostart.registered_exe_in_views("CorelDRAW.Application", only_64)
+        self.assertIsNone(exe)
+        self.assertIn("no LocalServer32", why)
+
+    def test_a_refused_read_raises_instead_of_falling_back(self):
+        read = views({"64-bit": {"CorelDRAW.Application\\CLSID": PermissionError("access denied")}, "32-bit": CHAIN})
+        with self.assertRaises(PermissionError):
+            autostart.registered_exe_in_views("CorelDRAW.Application", read)
+
+
+class LaunchMarkerTests(unittest.TestCase):
+    def setUp(self):
+        self.local = tempfile.TemporaryDirectory()
+        self.addCleanup(self.local.cleanup)
+        self.now = 1000.0
+        for target in (patch.dict(os.environ, {"LOCALAPPDATA": self.local.name}),
+                       patch.object(autostart, "wall_clock", lambda: self.now)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def test_a_request_is_pending_for_the_grace_then_not(self):
+        self.assertIsNone(autostart.launch_pending())
+        autostart.mark_launch_requested()
+        self.assertTrue(os.path.isfile(autostart.marker_path()))
+        self.now += 30
+        self.assertEqual(autostart.launch_pending(), 30)
+        self.now += autostart.LAUNCH_GRACE
+        self.assertIsNone(autostart.launch_pending())
+
+    def test_a_cleared_or_unreadable_marker_is_no_request(self):
+        autostart.mark_launch_requested()
+        autostart.clear_launch_requested()
+        self.assertIsNone(autostart.launch_pending())
+        autostart.clear_launch_requested()  # Twice is fine.
+        with open(autostart.marker_path(), "w", encoding="utf-8") as file:
+            file.write("not a time")
+        self.assertIsNone(autostart.launch_pending())
+
+    def test_a_marker_from_the_future_is_no_request(self):
+        autostart.mark_launch_requested()
+        self.now -= 3600  # The clock went back.
+        self.assertIsNone(autostart.launch_pending())
 
 
 MAIN = Window(title="CorelDRAW - Job.cdr", window_class="CorelDRAW24", owned=False, enabled=True)

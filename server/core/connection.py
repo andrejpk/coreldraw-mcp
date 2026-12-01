@@ -48,8 +48,13 @@ _CAN_START = sys.platform == "win32"
 _monotonic = time.monotonic
 _sleep = time.sleep
 _SESSION_MUTEX = r"Local\CorelDRAW-MCP-COM"
-#: An operation's COM time limit, including any wait for CorelDRAW to start.
+#: The longest a call takes, whatever happens: the wait for CorelDRAW to start, the queue, the COM call and the wait
+#: for an overrunning read-only call to be interrupted all come out of it.
 OPERATION_TIMEOUT = 60.0
+#: How long a call may wait for a free worker before it gives up without starting.
+QUEUE_TIMEOUT = 2.0
+#: How long an overrunning read-only call is given to stop once interrupted.
+INTERRUPT_GRACE = 5.0
 
 
 def _failed(state, error):
@@ -73,7 +78,7 @@ def error_text(exc) -> str:
 
 def _registered_server_exe(prog_id):
     """The program the ProgID's registration names, or None."""
-    return autostart.registered_exe(prog_id, autostart.read_classes_root)[0]
+    return autostart.registered_program(prog_id)[0]
 
 
 def _registered_server_is_running(prog_id):
@@ -274,7 +279,7 @@ class _COMThread(threading.Thread):
                 ctypes.c_ulong(self.ident), ctypes.py_object(OperationInterruptedError))
             return changed == 1
 
-    def call(self, func, *, timeout=60.0, queue_timeout=2.0, name=None, read_only=False):
+    def call(self, func, *, timeout=60.0, queue_timeout=QUEUE_TIMEOUT, name=None, read_only=False):
         with self._lock:
             if self._closed or not self.is_alive():
                 raise _BridgeError("unavailable", "CorelDRAW worker is not running")
@@ -298,7 +303,7 @@ class _COMThread(threading.Thread):
             if read_only and self._interrupt(task):
                 try:
                     # The interrupt lands when the COM call in progress returns, usually well under a second.
-                    return task.future.result(5.0)
+                    return task.future.result(INTERRUPT_GRACE)
                 except TimeoutError:
                     pass
                 raise _BridgeError(
@@ -464,7 +469,7 @@ class CorelDrawConnection:
         if not self._start_lock.acquire(timeout=max(0.0, left())):
             return _failed("starting", "Another call is starting CorelDRAW. Poll get_coreldraw_status, then retry.")
         try:
-            exe, problem = autostart.registered_exe(self.config.app_name, autostart.read_classes_root)
+            exe, problem = autostart.registered_program(self.config.app_name)
             if exe is None:
                 return _failed("not_running", f"CorelDRAW is not installed as expected: {problem}. Install CorelDRAW "
                                "or set COREL_CORELDRAW_APP_NAME.")
@@ -479,21 +484,31 @@ class CorelDrawConnection:
                 if why_not is not None:
                     return _failed("not_running", f"CorelDRAW is not running and cannot be started here: {why_not}. "
                                    "Start it in the interactive desktop session.")
-                # Held from the check until the new process shows, so no other client starts a second one.
+                # Under the start mutex: check, then ask for a start unless one was asked for within the launch grace
+                # (Explorer may take a while to create the process), so no client asks twice.
                 with autostart.start_mutex(max(0.0, left())) as held:
                     if not held:
                         return _failed("starting", "Another client is starting CorelDRAW. Poll "
                                        "get_coreldraw_status, then retry.")
                     process = autostart.find_process(exe)
-                    if process is None:
+                    pending = autostart.launch_pending() if process is None else None
+                    if process is None and pending is None:
                         logger.info("Starting CorelDRAW ({}): not running in this session", exe)
-                        autostart.launch(exe)
+                        autostart.mark_launch_requested()
+                        try:
+                            autostart.launch(exe)
+                        except OSError as exc:
+                            autostart.clear_launch_requested()
+                            return _failed("not_running", f"Could not start CorelDRAW ({exe}): {exc}")
                         launched = True
-                        while process is None and left() > 0:
-                            _sleep(0.5)
-                            process = autostart.find_process(exe)
+                        pending = 0.0
+                    while process is None and left() > 0:
+                        _sleep(0.5)
+                        process = autostart.find_process(exe)
                 if process is None:
-                    return _failed("not_running", f"CorelDRAW ({exe}) did not start. Open it in the desktop session.")
+                    return _failed("starting", f"CorelDRAW was asked to start {pending:.0f} s ago and has not appeared "
+                                   "yet. Poll get_coreldraw_status, then retry; if it never appears, open it in the "
+                                   "desktop session.")
             while True:
                 state, dialogs = autostart.classify_windows(autostart.windows_of(process.pid),
                                                             self.config.main_window_class)
@@ -520,13 +535,17 @@ class CorelDrawConnection:
         if not_ready is not None:
             logger.warning("CorelDRAW {}: {}", not_ready["state"], not_ready["error"])
             return not_ready
-        # Waiting for CorelDRAW to start comes out of an operation's 60 s, so the call's whole time stays within it.
+        # The wait for CorelDRAW, the queue and an interrupted read's grace all come out of OPERATION_TIMEOUT, so the
+        # call's whole time stays within it.
         spent = _monotonic() - began
+        queue = 0.1 if probe else QUEUE_TIMEOUT
+        grace = INTERRUPT_GRACE if probe or read_only else 0.0
+        timeout = 2.0 if probe else max(OPERATION_TIMEOUT - spent - queue - grace, 1.0)
         try:
             result = self._com_thread.call(
                 lambda: self._execute(func, args, kwargs or {}, probe=probe, read_only=read_only),
-                timeout=2.0 if probe else max(OPERATION_TIMEOUT - spent, 1.0),
-                queue_timeout=0.1 if probe else 2.0,
+                timeout=timeout,
+                queue_timeout=queue,
                 name="get_coreldraw_status" if probe else _operation_name(func),
                 read_only=probe or read_only,
             )

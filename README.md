@@ -140,21 +140,26 @@ call finds no CorelDRAW running for the same user in the same Windows
 session, the bridge starts it:
 
 - the program is the one the ProgID's COM registration names (its CLSID's
-  `LocalServer32`, read in the 64-bit then the 32-bit registry view, following
-  `CurVer`), and only a fully qualified path, so `CorelDRAW.Application`
-  starts the newest suite installed;
+  `LocalServer32`, following `CurVer`, the whole chain read in the 64-bit
+  registry view, or in the 32-bit one when a key is missing there; a refused
+  read answers `unavailable`), and only a path on a local drive letter (never
+  a share that could hang the call), so `CorelDRAW.Application` starts the
+  newest suite installed;
 - it is started through the session's Explorer (`%SystemRoot%\explorer.exe`),
   as from the Start menu, so CorelDRAW is not the bridge's child and keeps
-  running after it; never from session 0 (a service) or a session with no
-  desktop shell, which answer `not_running`;
-- the named mutex `Local\CorelDRAW-MCP-Start` is held from the check until
-  the new process shows, so two bridges (or any other client that takes it)
-  never both start one;
+  running after it; only when the bridge's desktop has a shell window owned
+  by the bridge's own user (never from session 0 or another user's shell),
+  else `not_running`;
+- the named mutex `Local\CorelDRAW-MCP-Start` is held while a client checks
+  and asks for a start, and the request is recorded
+  (`%LOCALAPPDATA%\coreldraw-mcp\launch-requested`): for 90 s any client that
+  finds no CorelDRAW waits for that start and answers `starting` instead of
+  asking again, however long Explorer takes;
 - the call waits at most 10 s (`COREL_CORELDRAW_START_WAIT`) for CorelDRAW's
   main window (class `CorelDRAW<version>`, `COREL_CORELDRAW_MAIN_WINDOW_CLASS`)
   to be enabled, and answers `starting` otherwise: poll `get_coreldraw_status`
-  and retry. That wait comes out of the operation's 60-second COM deadline,
-  so starting CorelDRAW never makes a call longer;
+  and retry. A call never takes longer than 60 seconds in all: the start wait,
+  the queue and the grace an overrunning read gets to stop come out of it;
 - `blocked` names a dialog that needs a person (a sign-in or licence prompt,
   standalone or disabling the main window) once CorelDRAW has run for 30 s;
   `not_running` means it is not installed or did not start.
@@ -165,10 +170,9 @@ fallback only after verifying the registered executable is running for the
 same user in the same Windows session. Avoid closing CorelDRAW during a tool
 call.
 
-The 90-second client timeout leaves room for the bridge's 60-second COM
-deadline (which includes any wait for CorelDRAW to start) and two seconds of
-queue time; a status check answers within the 10-second start wait plus two
-seconds. A client with a shorter limit should stay above 62 seconds. Expired queued requests are cancelled.
+The 90-second client timeout leaves room for the bridge's 60-second limit
+on a call (which includes any wait for CorelDRAW to start, the queue and an
+interrupted read's grace); a status check answers within about 17 seconds. Expired queued requests are cancelled.
 The bridge never replays a tool call. If a running call stalls, look for a
 CorelDRAW dialog and verify the document or export before retrying. A call
 may finish after timing out. Separate stdio clients serialize CorelDRAW
