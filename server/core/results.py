@@ -1,9 +1,10 @@
 """Turn bridge results (``conn.safe_call`` / ``conn.read_call``) into ToolResults with consistent feedback.
 
 Every failure has an English ``error`` saying what went wrong and, where useful, the next step. A failure of the
-call itself also reports ``data.state``: ``busy`` or ``timeout`` (retry later or poll get_coreldraw_status),
-``disconnected``, ``not_running`` or ``unavailable`` (CorelDRAW is not reachable), or ``tool_error`` (the request
-failed: fix it), plus the document and page the call targeted.
+call itself also reports ``data.state``: ``busy``, ``timeout`` or ``starting`` (retry later or poll
+get_coreldraw_status), ``blocked`` (a CorelDRAW dialog needs a person), ``disconnected``, ``not_running`` or
+``unavailable`` (CorelDRAW is not reachable), or ``tool_error`` (the request failed: fix it), plus the document and
+page the call targeted.
 
 On the wire (``CorelTool``) a failed ToolResult is an MCP error result (``isError: true``) that still carries the
 same structured content and text, so hosts flag the failure and clients that read ``structuredContent`` (or
