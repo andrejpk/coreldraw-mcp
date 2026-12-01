@@ -27,8 +27,9 @@ INSTRUCTIONS = """CorelDRAW automation. Conventions shared by every tool:
   changing nothing, for locked or master layers, effect-generated objects and other unsupported targets, and
   list each target in data.refused.
 - Every tool returns {success, message, data, error}. A failed call's error says what to do next, and
-  data.state tells CorelDRAW problems (busy or timeout: retry or poll get_coreldraw_status; disconnected,
-  not_running, unavailable) from a request to fix (tool_error).
+  data.state tells CorelDRAW problems (busy, timeout or starting: retry or poll get_coreldraw_status; blocked: a
+  dialog needs a person in the desktop session; disconnected, not_running, unavailable) from a request to fix
+  (tool_error). A call starts CorelDRAW when it is not running.
 """
 mcp = FastMCP("coreldraw-signage", instructions=INSTRUCTIONS)
 
@@ -75,6 +76,9 @@ def setup_logging(*, http):
 
 def get_coreldraw_status() -> ToolResult:
     """Check that CorelDRAW responds, without touching any document. Returns state "ready" and the version.
+
+    Starts CorelDRAW first when it is not running, and waits for it (state "starting" if it needs longer,
+    "blocked" with the title if a dialog needs a person).
 
     While another tool runs: state "busy" and running (operation, seconds, read_only, time_limit_seconds,
     timed_out, interrupting).

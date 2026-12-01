@@ -6,7 +6,7 @@
 
 - **所有 COM 调用仅 Windows 有效**。macOS 只能做语法检查（AST parse + import 不含 COM 的模块）
 - **Python 必须是 64-bit**（`pywin32` 与 CorelDRAW 位数必须一致，32-bit Python 会导致 COM 调用静默失败）
-- **CorelDRAW 必须预先启动**，MCP Server 连接失败不会自动拉起
+- **会话中没有运行 CorelDRAW 时，调用会按 ProgID 的 COM 注册（CLSID 的 `LocalServer32`）经 Explorer 启动它并等待主窗口可用**（`COREL_CORELDRAW_START_TIMEOUT`，默认 75 秒；`COREL_CORELDRAW_AUTOSTART=0` 关闭）。仍在启动返回 `starting`，对话框挡住返回 `blocked`（带标题，需要人在桌面处理）
 
 ## 入口与运行方式
 

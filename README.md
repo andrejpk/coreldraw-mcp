@@ -135,12 +135,22 @@ tool_timeout_sec = 90
 ```
 
 Codex launches the bridge when it initializes the MCP connection and owns
-the child process. Open CorelDRAW yourself in the same Windows session.
-The bridge can start while CorelDRAW is closed; use `get_coreldraw_status`
-to check whether COM is ready. CorelDRAW 2022 can omit the application from
-the Running Object Table. The bridge uses COM dispatch as a fallback only
-after verifying the registered executable is already running for the same
-user in the same Windows session. Avoid closing CorelDRAW during a tool call.
+the child process. The bridge can start while CorelDRAW is closed. When a
+call finds no CorelDRAW running for the same user in the same Windows
+session, the bridge starts it: the program the ProgID's COM registration
+names (its CLSID's `LocalServer32`, so `CorelDRAW.Application` is the newest
+suite installed), through Explorer, so CorelDRAW is not the bridge's child
+and keeps running after it. The call waits until CorelDRAW's main window is
+enabled (`COREL_CORELDRAW_START_TIMEOUT`, 75 s by default), then attaches.
+It answers `starting` if CorelDRAW is still starting by then (poll
+`get_coreldraw_status`), `blocked` with the dialog's title if a dialog stays
+in the way (a sign-in or licence prompt: answer it in the desktop session),
+and `not_running` if CorelDRAW is not installed or did not start. Set
+`COREL_CORELDRAW_AUTOSTART=0` to never start it. CorelDRAW 2022 can omit the
+application from the Running Object Table. The bridge uses COM dispatch as a
+fallback only after verifying the registered executable is running for the
+same user in the same Windows session. Avoid closing CorelDRAW during a tool
+call.
 
 The 90-second client timeout leaves room for the bridge's 60-second COM
 deadline and two seconds of queue time. Expired queued requests are cancelled.

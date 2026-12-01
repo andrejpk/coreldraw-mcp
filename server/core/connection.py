@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -38,14 +39,26 @@ if sys.platform == "win32":
 
     import pythoncom
     import win32com.client
+    import win32con
     import win32event
+    import win32gui
+    import win32process
     import win32ts
 
 # RPC failures indicating a dead proxy, as opposed to a busy app or a tool error.
 _STALE = {0x80010108, 0x800401FD, 0x800706BA, 0x800706BE, 0x80010007, 0x80010012}
 _BUSY = {0x80010001, 0x8001010A}
 _NOT_RUNNING = 0x800401E3
+#: Whether this platform can start CorelDRAW (tests may turn it on).
+_CAN_START = sys.platform == "win32"
+# The clock ensure_running waits on (tests replace both).
+_monotonic = time.monotonic
+_sleep = time.sleep
 _SESSION_MUTEX = r"Local\CorelDRAW-MCP-COM"
+
+
+def _failed(state, error):
+    return {"success": False, "state": state, "result": None, "error": error}
 
 
 def _hresult(exc):
@@ -63,15 +76,28 @@ def error_text(exc) -> str:
     return str(exc) or type(exc).__name__
 
 
-def _registered_server_is_running(prog_id):
-    """Check the configured Corel executable, same Windows user and logon session."""
+def _registered_server_exe(prog_id):
+    """The program the ProgID's class is served by (its LocalServer32), or None when it names none."""
     clsid = pythoncom.MakeIID(prog_id)
-    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\LocalServer32") as key:
-        command, _ = winreg.QueryValueEx(key, "")
-    match = re.match(r'^\s*"([^"]+\.exe)"|^\s*(.+?\.exe)(?:\s|$)', command, re.IGNORECASE)
+    command = None
+    for root in (rf"CLSID\{clsid}\LocalServer32", rf"WOW6432Node\CLSID\{clsid}\LocalServer32"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, root) as key:
+                command, _ = winreg.QueryValueEx(key, "")
+            break
+        except OSError:
+            continue
+    match = re.match(r'^\s*"([^"]+\.exe)"|^\s*(.+?\.exe)(?:\s|$)', command or "", re.IGNORECASE)
     if not match:
-        return False
-    expected = os.path.normcase(os.path.expandvars(match.group(1) or match.group(2)))
+        return None
+    return os.path.normcase(os.path.expandvars(match.group(1) or match.group(2)))
+
+
+def _registered_server_process(prog_id):
+    """The registered program's process for our user in our logon session, or None."""
+    expected = _registered_server_exe(prog_id)
+    if expected is None:
+        return None
     pid = os.getpid()
     user = psutil.Process(pid).username().casefold()
     session = win32ts.ProcessIdToSessionId(pid)
@@ -86,10 +112,67 @@ def _registered_server_is_running(prog_id):
                 and win32ts.ProcessIdToSessionId(candidate) == session
                 and process.is_running()
             ):
-                return True
+                return process
         except (psutil.Error, OSError, pythoncom.error):
             continue
-    return False
+    return None
+
+
+def _registered_server_is_running(prog_id):
+    """Check the configured Corel executable, same Windows user and logon session."""
+    return _registered_server_process(prog_id) is not None
+
+
+def _window_state(pid):
+    """("ready", []) when the process shows an enabled main window, ("blocked", dialog titles) when a dialog
+    disables it or stands alone, else ("starting", [])."""
+    main, dialogs = [], []
+
+    def visit(hwnd, _):
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != pid or not win32gui.IsWindowVisible(hwnd):
+            return True
+        if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+            dialogs.append(win32gui.GetWindowText(hwnd))
+        elif win32gui.GetWindowText(hwnd):
+            main.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    titles = [title for title in dialogs if title]
+    if any(win32gui.IsWindowEnabled(hwnd) for hwnd in main):
+        return "ready", []
+    if main or titles:
+        # A modal dialog disables the window that owns it.
+        return "blocked", titles
+    return "starting", []
+
+
+def _launch(exe):
+    """Start the program as from the Start menu: through Explorer when it runs in this session, so CorelDRAW is
+    not our child and outlives this server; else detached from our process tree and job."""
+    session = win32ts.ProcessIdToSessionId(os.getpid())
+    for process in psutil.process_iter(["name"]):
+        try:
+            if (process.info["name"] or "").casefold() == "explorer.exe" and (
+                    win32ts.ProcessIdToSessionId(process.pid) == session):
+                subprocess.Popen(["explorer.exe", exe], close_fds=True)
+                return
+        except (psutil.Error, OSError, pythoncom.error):
+            continue
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen([exe], close_fds=True, cwd=os.path.dirname(exe),
+                         creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+    except OSError:
+        # A job that allows no breakaway.
+        subprocess.Popen([exe], close_fds=True, cwd=os.path.dirname(exe), creationflags=flags)
+
+
+def _env_seconds(name, default):
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -97,6 +180,17 @@ class ConnectionConfig:
     app_name: str = field(
         default_factory=lambda: os.environ.get("COREL_CORELDRAW_APP_NAME", "CorelDRAW.Application")
     )
+    #: Start the registered CorelDRAW when none runs in this session (COREL_CORELDRAW_AUTOSTART=0 turns it off).
+    autostart: bool = field(
+        default_factory=lambda: os.environ.get("COREL_CORELDRAW_AUTOSTART", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    #: How long a call waits for CorelDRAW to start before answering "starting" (COREL_CORELDRAW_START_TIMEOUT).
+    start_timeout: float = field(default_factory=lambda: _env_seconds("COREL_CORELDRAW_START_TIMEOUT", 75.0))
+    #: How long a named dialog may stay before the call answers "blocked" instead of waiting it out.
+    dialog_grace: float = 20.0
+    #: After starting CorelDRAW, how long to let it finish starting once its window shows, before attaching.
+    settle: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -318,6 +412,8 @@ class CorelDrawConnection:
         self.config = config or ConnectionConfig()
         self._app = None
         self._status = ConnectionStatus()
+        #: One caller starts CorelDRAW at a time; the others wait for it.
+        self._start_lock = threading.Lock()
         #: Incremented on the worker after every operation that may have changed a document.
         self.generation = 0
         self._com_thread = _COMThread(self._clear_proxy)
@@ -351,8 +447,9 @@ class CorelDrawConnection:
             # already running for our interactive user in this session.
             if not _registered_server_is_running(self.config.app_name):
                 raise _BridgeError(
-                    "not_running", "CorelDRAW is not available in this Windows session. "
-                    "Open it in your desktop session and dismiss any startup dialog."
+                    "not_running", "CorelDRAW is not running in this Windows session"
+                    + ("" if self.config.autostart else " and starting it is turned off (COREL_CORELDRAW_AUTOSTART)")
+                    + ". Open it in the desktop session and dismiss any startup dialog."
                 ) from None
             app = win32com.client.Dispatch(self.config.app_name)
         version = str(app.Version)
@@ -423,7 +520,68 @@ class CorelDrawConnection:
                     self._clear_proxy(error)
             return {"success": False, "state": state, "result": None, "error": error}
 
+    def ensure_running(self):
+        """Start CorelDRAW when it is not running in this session, and wait until its main window is enabled.
+
+        Runs on the caller's thread, before a call reaches the COM worker, so starting CorelDRAW never counts
+        against a call's time limit. Returns None when CorelDRAW is up (or attached already, or this platform
+        cannot start it), else a failed result: ``not_running`` (not registered, would not start, or starting
+        is off), ``starting`` (started, not ready within ``start_timeout``) or ``blocked`` (a dialog needs a
+        person in the desktop session).
+        """
+        if self._app is not None or not _CAN_START:
+            return None
+        with self._start_lock:
+            name = self.config.app_name
+            process = _registered_server_process(name)
+            started = _monotonic()
+            launched = process is None
+            if process is None:
+                if not self.config.autostart:
+                    return None  # The attach reports not_running.
+                exe = _registered_server_exe(name)
+                if exe is None or not os.path.isfile(exe):
+                    return _failed("not_running", f"CorelDRAW is not installed as {name}: its registration names "
+                                   f"{exe or 'no program'}. Install CorelDRAW or set COREL_CORELDRAW_APP_NAME.")
+                logger.info("Starting CorelDRAW ({}): not running in this session", exe)
+                try:
+                    _launch(exe)
+                except OSError as exc:
+                    return _failed("not_running", f"Could not start CorelDRAW ({exe}): {exc}")
+            while True:
+                waited = _monotonic() - started
+                if process is None:
+                    process = _registered_server_process(name)
+                if process is not None:
+                    try:
+                        state, dialogs = _window_state(process.pid)
+                    except Exception as exc:  # The process went away, or its windows changed while read.
+                        logger.debug("CorelDRAW window check: {}", exc)
+                        state, dialogs, process = "starting", [], None
+                    if state == "ready":
+                        if launched:
+                            # Its window shows before it serves COM; attaching too early starts another copy.
+                            _sleep(self.config.settle)
+                        if waited > 1:
+                            logger.info("CorelDRAW is ready after {:.0f} s", waited)
+                        return None
+                    named = [title for title in dialogs if title]
+                    if state == "blocked" and named and waited >= self.config.dialog_grace:
+                        return _failed("blocked", f"A CorelDRAW dialog needs an answer in the desktop session: "
+                                       f"{'; '.join(named)}. Answer it, then retry.")
+                if waited >= self.config.start_timeout:
+                    if process is None:
+                        return _failed("not_running", f"CorelDRAW did not start within "
+                                       f"{self.config.start_timeout:g} s. Open it in the desktop session.")
+                    return _failed("starting", f"CorelDRAW is still starting after {self.config.start_timeout:g} s."
+                                   " Poll get_coreldraw_status, then retry.")
+                _sleep(1.0)
+
     def _call(self, func, args=(), kwargs=None, *, probe=False, read_only=False):
+        not_ready = self.ensure_running()
+        if not_ready is not None:
+            logger.warning("CorelDRAW {}: {}", not_ready["state"], not_ready["error"])
+            return not_ready
         try:
             result = self._com_thread.call(
                 lambda: self._execute(func, args, kwargs or {}, probe=probe, read_only=read_only),
