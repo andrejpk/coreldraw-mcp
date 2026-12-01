@@ -35,6 +35,10 @@ class BridgeTests(unittest.TestCase):
         isolated_mutex = patch.object(connection, "_SESSION_MUTEX", rf"Local\CorelDRAW-MCP-Test-{uuid4()}")
         isolated_mutex.start()
         self.addCleanup(isolated_mutex.stop)
+        # Never start a real CorelDRAW from a test; the ensure_running tests turn it back on with fakes.
+        no_start = patch.object(connection, "_CAN_START", False)
+        no_start.start()
+        self.addCleanup(no_start.stop)
 
     def test_expired_queued_work_never_runs(self):
         worker = connection._COMThread(lambda: None)
