@@ -269,6 +269,17 @@ class BridgeTests(unittest.TestCase):
         launch.assert_not_called()
         attach.assert_not_called()
 
+    def test_a_window_that_stays_disabled_without_a_named_dialog_is_blocked(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        clock, _, attach = self._ensure_patches(
+            bridge, processes=[SimpleNamespace(pid=7)], windows=[("blocked", [])])
+        status = bridge.probe()
+        self.assertEqual(status["state"], "blocked")
+        self.assertIn("stays disabled", status["error"])
+        self.assertGreaterEqual(clock.now, bridge.config.start_timeout)
+        attach.assert_not_called()
+
     def test_a_corel_that_never_shows_its_window_is_still_starting(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)

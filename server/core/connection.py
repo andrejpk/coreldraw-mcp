@@ -548,6 +548,7 @@ class CorelDrawConnection:
                     _launch(exe)
                 except OSError as exc:
                     return _failed("not_running", f"Could not start CorelDRAW ({exe}): {exc}")
+            state = "starting"
             while True:
                 waited = _monotonic() - started
                 if process is None:
@@ -570,6 +571,9 @@ class CorelDrawConnection:
                         return _failed("blocked", f"A CorelDRAW dialog needs an answer in the desktop session: "
                                        f"{'; '.join(named)}. Answer it, then retry.")
                 if waited >= self.config.start_timeout:
+                    if process is not None and state == "blocked":
+                        return _failed("blocked", "CorelDRAW's main window stays disabled: a dialog may need an "
+                                       "answer in the desktop session. Answer it, then retry.")
                     if process is None:
                         return _failed("not_running", f"CorelDRAW did not start within "
                                        f"{self.config.start_timeout:g} s. Open it in the desktop session.")
