@@ -4,11 +4,12 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from core import connection
+from core import autostart, connection
 
 
 class FakeClock:
@@ -24,6 +25,10 @@ class FakeClock:
     def sleep(self, seconds):
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+CORELDRAW = SimpleNamespace(pid=4242)
+MAIN = autostart.Window(title="CorelDRAW 2022", window_class="CorelDRAW24", owned=False, enabled=True)
 
 
 class RpcError(Exception):
@@ -196,30 +201,40 @@ class BridgeTests(unittest.TestCase):
         bridge.safe_call(Mock(side_effect=ValueError("failed edit")))
         self.assertEqual(bridge.generation, start + 2)
 
-    def _ensure_patches(self, bridge, *, processes, windows, exe=r"c:\corel\Programs64\CorelDRW.exe"):
-        """Patches the Windows parts of ensure_running: the registered program, its process and its windows."""
+    def _ensure_patches(self, bridge, *, processes, windows, exe=r"c:\corel\programs64\coreldrw.exe",
+                        age=60.0, shell=None, mutex_free=True):
+        """Patches the Windows parts of ensure_running: the registered program, its process, its windows, the
+        desktop shell and the start mutex."""
         clock = FakeClock()
         process_seq = iter(processes)
         window_seq = iter(windows)
-        last = {"process": None, "window": ("starting", [])}
+        last = {"process": None, "windows": []}
 
-        def next_process(_name):
+        def next_process(_exe):
             last["process"] = next(process_seq, last["process"])
             return last["process"]
 
-        def next_window(_pid):
-            last["window"] = next(window_seq, last["window"])
-            return last["window"]
+        def next_windows(_pid):
+            last["windows"] = next(window_seq, last["windows"])
+            return last["windows"]
+
+        @contextmanager
+        def start_mutex(_timeout):
+            yield mutex_free
 
         launch = Mock()
         for target in (
             patch.object(connection, "_CAN_START", True),
             patch.object(connection, "_monotonic", clock.monotonic),
             patch.object(connection, "_sleep", clock.sleep),
-            patch.object(connection, "_registered_server_exe", return_value=exe),
-            patch.object(connection, "_registered_server_process", side_effect=next_process),
-            patch.object(connection, "_window_state", side_effect=next_window),
-            patch.object(connection, "_launch", launch),
+            patch.object(autostart, "registered_exe",
+                         return_value=(exe, None) if exe else (None, "CorelDRAW.Application is not registered")),
+            patch.object(autostart, "find_process", side_effect=next_process),
+            patch.object(autostart, "windows_of", side_effect=next_windows),
+            patch.object(autostart, "process_age", return_value=age),
+            patch.object(autostart, "session_shell", return_value=shell),
+            patch.object(autostart, "start_mutex", start_mutex),
+            patch.object(autostart, "launch", launch),
             patch.object(connection.os.path, "isfile", return_value=True),
         ):
             target.start()
@@ -230,68 +245,100 @@ class BridgeTests(unittest.TestCase):
         self.addCleanup(attach.stop)
         return clock, launch, attach_mock
 
-    def test_starts_corel_when_it_is_not_running_and_waits_for_its_window(self):
+    def test_starts_corel_and_attaches_once_its_main_window_is_up(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
-        corel = SimpleNamespace(pid=4242)
         clock, launch, attach = self._ensure_patches(
-            bridge, processes=[None, None, None, corel],
-            windows=[("starting", []), ("starting", []), ("ready", [])])
+            bridge, processes=[None, None, None, CORELDRAW], windows=[[], [MAIN]], age=2.0)
         status = bridge.probe()
         self.assertEqual(status, {"success": True, "state": "ready", "version": "24"})
-        launch.assert_called_once_with(r"c:\corel\Programs64\CorelDRW.exe")
+        launch.assert_called_once_with(r"c:\corel\programs64\coreldrw.exe")
         attach.assert_called_once()
-        # Waited for the window, then let it settle before attaching.
+        # Waited for the window, then let it settle, all within start_wait.
         self.assertEqual(clock.sleeps[-1], bridge.config.settle)
+        self.assertLessEqual(clock.now, bridge.config.start_wait)
         # Attached: the next call neither looks for the process nor starts anything.
         self.assertTrue(bridge.read_call(lambda: "read")["success"])
         launch.assert_called_once()
 
+    def test_a_slow_start_answers_starting_within_start_wait(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        clock, launch, attach = self._ensure_patches(
+            bridge, processes=[None, None, CORELDRAW], windows=[[]], age=4.0)
+        status = bridge.safe_call(Mock())
+        self.assertEqual(status["state"], "starting")
+        self.assertIn("get_coreldraw_status", status["error"])
+        self.assertLessEqual(clock.now, bridge.config.start_wait)
+        launch.assert_called_once()
+        attach.assert_not_called()
+
+    def test_waiting_for_corel_comes_out_of_the_operation_time_limit(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        clock, _, _ = self._ensure_patches(
+            bridge, processes=[None, None, None, CORELDRAW], windows=[[], [MAIN]], age=2.0)
+        call = Mock(return_value={"success": True, "result": "done"})
+        with patch.object(bridge._com_thread, "call", call):
+            bridge.safe_call(lambda: "done")
+        self.assertAlmostEqual(call.call_args.kwargs["timeout"], connection.OPERATION_TIMEOUT - clock.now)
+
     def test_a_running_corel_is_not_started_again(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
-        clock, launch, _ = self._ensure_patches(
-            bridge, processes=[SimpleNamespace(pid=7)], windows=[("ready", [])])
+        clock, launch, _ = self._ensure_patches(bridge, processes=[CORELDRAW], windows=[[MAIN]])
         self.assertTrue(bridge.probe()["success"])
         launch.assert_not_called()
         self.assertEqual(clock.sleeps, [])
 
-    def test_a_dialog_that_stays_is_reported_as_blocked(self):
+    def test_a_standalone_sign_in_dialog_is_blocked_not_ready(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
-        clock, launch, attach = self._ensure_patches(
-            bridge, processes=[SimpleNamespace(pid=7)], windows=[("blocked", ["Sign In", ""])])
+        sign_in = autostart.Window(title="Sign In", window_class="#32770", owned=False, enabled=True)
+        _, launch, attach = self._ensure_patches(bridge, processes=[CORELDRAW], windows=[[sign_in]], age=60.0)
         status = bridge.probe()
         self.assertEqual(status["state"], "blocked")
         self.assertIn("Sign In", status["error"])
-        self.assertGreaterEqual(clock.now, bridge.config.dialog_grace)
-        self.assertLess(clock.now, bridge.config.start_timeout)
         launch.assert_not_called()
         attach.assert_not_called()
 
-    def test_a_window_that_stays_disabled_without_a_named_dialog_is_blocked(self):
+    def test_a_young_corel_behind_a_dialog_is_still_starting(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
-        clock, _, attach = self._ensure_patches(
-            bridge, processes=[SimpleNamespace(pid=7)], windows=[("blocked", [])])
+        licence = autostart.Window(title="Licence", window_class="#32770", owned=True, enabled=True)
+        disabled = autostart.Window(title="CorelDRAW", window_class="CorelDRAW24", owned=False, enabled=False)
+        _, _, attach = self._ensure_patches(bridge, processes=[CORELDRAW], windows=[[disabled, licence]], age=5.0)
+        self.assertEqual(bridge.probe()["state"], "starting")
+        attach.assert_not_called()
+
+    def test_another_client_starting_corel_answers_starting(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        _, launch, _ = self._ensure_patches(bridge, processes=[None], windows=[], mutex_free=False)
         status = bridge.probe()
-        self.assertEqual(status["state"], "blocked")
-        self.assertIn("stays disabled", status["error"])
-        self.assertGreaterEqual(clock.now, bridge.config.start_timeout)
-        attach.assert_not_called()
+        self.assertEqual(status["state"], "starting")
+        self.assertIn("Another client", status["error"])
+        launch.assert_not_called()
 
-    def test_a_corel_that_never_shows_its_window_is_still_starting(self):
+    def test_a_corel_started_meanwhile_by_another_client_is_not_started_again(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
-        clock, _, attach = self._ensure_patches(
-            bridge, processes=[None, SimpleNamespace(pid=7)], windows=[("starting", [])])
-        status = bridge.safe_call(Mock())
-        self.assertEqual(status["state"], "starting")
-        self.assertIn("get_coreldraw_status", status["error"])
-        self.assertGreaterEqual(clock.now, bridge.config.start_timeout)
-        attach.assert_not_called()
+        # Not running at the first look; running at the look under the start mutex.
+        _, launch, _ = self._ensure_patches(bridge, processes=[None, CORELDRAW], windows=[[MAIN]])
+        self.assertTrue(bridge.probe()["success"])
+        launch.assert_not_called()
 
-    def test_a_corel_that_does_not_start_is_not_running(self):
+    def test_no_start_without_a_desktop_shell(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        _, launch, _ = self._ensure_patches(
+            bridge, processes=[None], windows=[], shell="this bridge runs in session 0 (a service)")
+        status = bridge.probe()
+        self.assertEqual(status["state"], "not_running")
+        self.assertIn("session 0", status["error"])
+        launch.assert_not_called()
+
+    def test_a_corel_that_does_not_appear_is_not_running(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
         _, launch, _ = self._ensure_patches(bridge, processes=[None], windows=[])
@@ -310,14 +357,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.probe()["state"], "not_running")
         launch.assert_not_called()
 
-    def test_a_missing_registered_program_is_not_running(self):
+    def test_an_unregistered_program_is_not_running(self):
         bridge = connection.CorelDrawConnection()
         self.addCleanup(bridge.disconnect)
         _, launch, _ = self._ensure_patches(bridge, processes=[None], windows=[], exe=None)
         status = bridge.probe()
         self.assertEqual(status["state"], "not_running")
-        self.assertIn("not installed", status["error"])
+        self.assertIn("not registered", status["error"])
         launch.assert_not_called()
+
+    def test_a_lookup_that_raises_is_an_answer_not_an_exception(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        self._ensure_patches(bridge, processes=[], windows=[])
+        with patch.object(autostart, "find_process", side_effect=OSError("access denied")):
+            status = bridge.probe()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("access denied", status["error"])
 
     @staticmethod
     def _attach_fake(bridge, app):
