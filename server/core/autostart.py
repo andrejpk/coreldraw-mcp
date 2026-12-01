@@ -63,25 +63,32 @@ def exe_from_command(command, expand=os.path.expandvars):
     return ntpath.normcase(ntpath.normpath(path))
 
 
+class InvalidRegistrationError(Exception):
+    """The registration is there but names no program the bridge may start: never a reason to read another view."""
+
+
 def registered_exe(prog_id, read):
     """(program, None) for the ProgID's registered local server, or (None, why not), read in one registry view.
 
     ``read(path)`` returns the default value of ``HKEY_CLASSES_ROOT\\<path>``, or None when the key is missing; any
-    other failure (access denied) raises.
+    other failure (access denied) raises, and so does a registration whose server names no usable program
+    (``InvalidRegistrationError``).
     """
     clsid = read(rf"{prog_id}\CLSID")
     if not clsid:
         current = read(rf"{prog_id}\CurVer")
         if current and current != prog_id:
             clsid = read(rf"{current}\CLSID")
-    if not clsid or not _GUID.match(clsid.strip()):
+    if not clsid:
         return None, f"{prog_id} is not registered (no CLSID)"
+    if not _GUID.match(clsid.strip()):
+        raise InvalidRegistrationError(f"{prog_id}'s CLSID is not a CLSID: {clsid}")
     command = read(rf"CLSID\{clsid.strip()}\LocalServer32")
     if not command:
         return None, f"{prog_id}'s class {clsid.strip()} has no LocalServer32"
     exe = exe_from_command(command)
     if exe is None:
-        return None, f"{prog_id}'s LocalServer32 names no program on a local drive: {command}"
+        raise InvalidRegistrationError(f"{prog_id}'s LocalServer32 names no program on a local drive: {command}")
     return exe, None
 
 
@@ -90,8 +97,9 @@ VIEWS = ("64-bit", "32-bit")
 
 
 def registered_exe_in_views(prog_id, read_view):
-    """``registered_exe`` with the whole chain read in the 64-bit view, or, when a key of it is missing there, in the
-    32-bit view; never mixed. ``read_view(view, path)`` reads one value of one view (None when missing)."""
+    """``registered_exe`` with the whole chain read in the 64-bit view, or, only when a key of it is absent there, in
+    the 32-bit view; never mixed. A 64-bit registration that names an unusable program raises rather than falling
+    back to an older 32-bit one. ``read_view(view, path)`` reads one value of one view (None when absent)."""
     why = None
     for view in VIEWS:
         exe, problem = registered_exe(prog_id, lambda path, view=view: read_view(view, path))
@@ -148,7 +156,7 @@ def registered_program(prog_id):
 
 
 def this_session():
-    return win32ts.ProcessIdToSessionId(os.getpid())
+    return win32ts.ProcessIdToSessionId(os.getpid()) if sys.platform == "win32" else 0
 
 
 def find_process(exe):
@@ -201,23 +209,38 @@ def session_shell():
         return f"the desktop shell's process cannot be read: {exc}"
     if theirs != ours:
         return f"the desktop shell belongs to {theirs}, not to this bridge's user {ours}"
+    try:
+        program = ntpath.normcase(psutil.Process(owner).exe())
+    except psutil.Error as exc:
+        return f"the desktop shell's program cannot be read: {exc}"
+    if program != ntpath.normcase(system_explorer()):
+        return f"the desktop shell is {program}, not {system_explorer()}"
     return None
 
 
 #: How long a requested start is waited for before another may be requested.
 LAUNCH_GRACE = 90.0
-#: The wall clock the marker is stamped with (tests replace it).
-wall_clock = time.time
 
 
-def marker_path():
-    """Where a client records that it asked for CorelDRAW to start: one file per user, beside its other state."""
+def uptime():
+    """Seconds since this machine started (GetTickCount64): the same in every process, and unmoved by clock
+    changes, so a marker from before a reboot reads as newer than now and is ignored."""
+    if sys.platform == "win32":
+        ticks = ctypes.windll.kernel32.GetTickCount64
+        ticks.restype = ctypes.c_uint64
+        return ticks() / 1000.0
+    return time.monotonic()
+
+
+def marker_path(session=None):
+    """Where a client records that it asked for CorelDRAW to start, for its user and its Windows session (a start
+    in another session is another CorelDRAW): ``%LOCALAPPDATA%\\coreldraw-mcp\\launch-requested-<session>``."""
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "coreldraw-mcp", "launch-requested")
+    return os.path.join(base, "coreldraw-mcp", f"launch-requested-{this_session() if session is None else session}")
 
 
 def launch_requested_at():
-    """When a client last asked for CorelDRAW to start (wall-clock seconds), or None."""
+    """The uptime at which a client of this session last asked for CorelDRAW to start, or None."""
     try:
         with open(marker_path(), encoding="utf-8") as file:
             return float(file.read().strip())
@@ -226,11 +249,13 @@ def launch_requested_at():
 
 
 def mark_launch_requested():
-    """Records that a start was asked for now; held under START_MUTEX."""
+    """Records that a start was asked for now; held under START_MUTEX. Written whole: a reader never sees half."""
     path = marker_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as file:
-        file.write(repr(wall_clock()))
+    temporary = f"{path}.{os.getpid()}.tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
+        file.write(repr(uptime()))
+    os.replace(temporary, path)
 
 
 def clear_launch_requested():
@@ -242,11 +267,12 @@ def clear_launch_requested():
 
 
 def launch_pending():
-    """Seconds since a start was asked for, while that is within LAUNCH_GRACE; else None."""
+    """Seconds since a start was asked for in this session, while that is within LAUNCH_GRACE; else None (none, too
+    old, or from before a reboot)."""
     at = launch_requested_at()
     if at is None:
         return None
-    since = wall_clock() - at
+    since = uptime() - at
     return since if 0 <= since < LAUNCH_GRACE else None
 
 

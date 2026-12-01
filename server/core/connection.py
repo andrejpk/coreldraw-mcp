@@ -463,8 +463,11 @@ class CorelDrawConnection:
             return _failed("unavailable", f"Could not check whether CorelDRAW is running: {exc}")
 
     def _ensure_running(self, started):
+        # Never longer than a call may take, whatever COREL_CORELDRAW_START_WAIT says.
+        wait = min(self.config.start_wait, OPERATION_TIMEOUT - QUEUE_TIMEOUT - INTERRUPT_GRACE - 1.0)
+
         def left():
-            return self.config.start_wait - (_monotonic() - started)
+            return wait - (_monotonic() - started)
 
         if not self._start_lock.acquire(timeout=max(0.0, left())):
             return _failed("starting", "Another call is starting CorelDRAW. Poll get_coreldraw_status, then retry.")

@@ -244,7 +244,8 @@ class BridgeTests(unittest.TestCase):
             patch.object(connection, "_CAN_START", True),
             patch.object(connection, "_monotonic", clock.monotonic),
             patch.object(connection, "_sleep", clock.sleep),
-            patch.object(autostart, "wall_clock", clock.monotonic),
+            patch.object(autostart, "uptime", clock.monotonic),
+            patch.object(autostart, "this_session", return_value=1),
             patch.dict(connection.os.environ, {"LOCALAPPDATA": local.name}),
             patch.object(autostart, "registered_program",
                          return_value=(exe, None) if exe else (None, "CorelDRAW.Application is not registered")),
@@ -380,6 +381,27 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status["state"], "not_running")
         self.assertIn("access denied", status["error"])
         self.assertIsNone(autostart.launch_requested_at())
+
+    def test_a_start_wait_longer_than_a_call_is_cut_to_the_call(self):
+        with patch.dict(connection.os.environ, {"COREL_CORELDRAW_START_WAIT": "90"}):
+            bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        self.assertEqual(bridge.config.start_wait, 90.0)
+        clock, _, _ = self._ensure_patches(bridge, processes=[None, None, CORELDRAW], windows=[[]], age=4.0)
+        self.assertEqual(bridge.probe()["state"], "starting")
+        budget = connection.OPERATION_TIMEOUT - connection.QUEUE_TIMEOUT - connection.INTERRUPT_GRACE
+        self.assertLess(clock.now, budget)
+
+    def test_an_unusable_registration_is_unavailable(self):
+        bridge = connection.CorelDrawConnection()
+        self.addCleanup(bridge.disconnect)
+        _, launch, _ = self._ensure_patches(bridge, processes=[None], windows=[])
+        broken = autostart.InvalidRegistrationError("LocalServer32 names no program on a local drive: CorelDRW.exe")
+        with patch.object(autostart, "registered_program", side_effect=broken):
+            status = bridge.probe()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("local drive", status["error"])
+        launch.assert_not_called()
 
     def test_a_registry_read_that_is_refused_is_unavailable(self):
         bridge = connection.CorelDrawConnection()

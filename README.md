@@ -141,22 +141,25 @@ session, the bridge starts it:
 
 - the program is the one the ProgID's COM registration names (its CLSID's
   `LocalServer32`, following `CurVer`, the whole chain read in the 64-bit
-  registry view, or in the 32-bit one when a key is missing there; a refused
-  read answers `unavailable`), and only a path on a local drive letter (never
+  registry view, or in the 32-bit one only when a key is absent there; a
+  refused read, or a 64-bit registration naming no usable program, answers
+  `unavailable`), and only a path on a local drive letter (never
   a share that could hang the call), so `CorelDRAW.Application` starts the
   newest suite installed;
 - it is started through the session's Explorer (`%SystemRoot%\explorer.exe`),
   as from the Start menu, so CorelDRAW is not the bridge's child and keeps
-  running after it; only when the bridge's desktop has a shell window owned
-  by the bridge's own user (never from session 0 or another user's shell),
-  else `not_running`;
+  running after it; only when the bridge's desktop has a shell window of
+  `%SystemRoot%\explorer.exe` owned by the bridge's own user (never from
+  session 0, another program or another user's shell), else `not_running`;
 - the named mutex `Local\CorelDRAW-MCP-Start` is held while a client checks
-  and asks for a start, and the request is recorded
-  (`%LOCALAPPDATA%\coreldraw-mcp\launch-requested`): for 90 s any client that
+  and asks for a start, and the request is recorded for that Windows session
+  (`%LOCALAPPDATA%\coreldraw-mcp\launch-requested-<session>`, the machine's
+  uptime, written whole): for 90 s of uptime any client in the session that
   finds no CorelDRAW waits for that start and answers `starting` instead of
-  asking again, however long Explorer takes;
-- the call waits at most 10 s (`COREL_CORELDRAW_START_WAIT`) for CorelDRAW's
-  main window (class `CorelDRAW<version>`, `COREL_CORELDRAW_MAIN_WINDOW_CLASS`)
+  asking again, however long Explorer takes; a record from before a reboot
+  counts for nothing;
+- the call waits at most 10 s (`COREL_CORELDRAW_START_WAIT`, never more than a call may take) for
+  CorelDRAW's main window (class `CorelDRAW<version>`, `COREL_CORELDRAW_MAIN_WINDOW_CLASS`)
   to be enabled, and answers `starting` otherwise: poll `get_coreldraw_status`
   and retry. A call never takes longer than 60 seconds in all: the start wait,
   the queue and the grace an overrunning read gets to stop come out of it;
