@@ -237,17 +237,17 @@ _PAGE_NAME_MAX = 255
 
 
 def page_name(value) -> str:
-    """A page name with surrounding whitespace trimmed; raises ValueError when it is empty, too long or has
-    control characters."""
+    """A page name with surrounding spaces trimmed; raises ValueError when it has control characters (checked
+    before trimming), or is empty or too long."""
     if not isinstance(value, str):
         raise ValueError("A page name must be a string")
-    name = value.strip()
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError(f"A page name must not contain control characters (tab, newline...): {value!r}")
+    name = value.strip(" ")
     if not name:
         raise ValueError("A page name must not be empty")
     if len(name) > _PAGE_NAME_MAX:
         raise ValueError(f"A page name must be at most {_PAGE_NAME_MAX} characters ({len(name)} given)")
-    if any(unicodedata.category(char) == "Cc" for char in name):
-        raise ValueError(f"A page name must not contain control characters (tab, newline...): {name!r}")
     return name
 
 
@@ -256,6 +256,28 @@ def _set_page_name(page, name):
     page.Name = name
     actual = page.Name
     return None if actual == name else f"page {page.Index} name reads back as {actual!r}, not {name!r}"
+
+
+def _page_names(doc):
+    return [doc.Pages(index).Name for index in range(1, doc.Pages.Count + 1)]
+
+
+def _roll_back(doc, before, active_before, problem):
+    """Undo a failed naming edit (its command group is closed) and check the pages are as before.
+
+    Undo runs only when the pages changed, so an edit that changed nothing never undoes an earlier step.
+    Returns (rolled_back, message).
+    """
+    if _page_names(doc) == before:
+        return True, f"{problem}. Nothing changed"
+    doc.Undo(1)
+    after = _page_names(doc)
+    if active_before <= doc.Pages.Count and doc.ActivePage.Index != active_before:
+        doc.Pages(active_before).Activate()
+    if after == before:
+        return True, f"{problem}. The edit was undone; the pages are as before"
+    return False, (f"{problem}. Undo did not restore the pages: before {before}, now {after}; inspect them and "
+                   "call undo if needed")
 
 
 def edit_pages(
@@ -274,8 +296,8 @@ def edit_pages(
 
     add: count (1-100) pages at the end, or after page_index; names (optional, count entries) names them.
     delete: page_index (not the only page). resize: page_index to width x height in unit. activate: make
-    page_index active. rename: page_index to name (trimmed, 1-255 characters, no control characters).
-    Edits are one undo step.
+    page_index active. rename: page_index to name. Names: 1-255 characters, no control characters, spaces
+    trimmed. Edits are one undo step; a failed rename or named add is undone.
     """
     if action not in _PAGE_ACTIONS:
         return ToolResult.fail(f"action must be one of {', '.join(_PAGE_ACTIONS)}")
@@ -321,18 +343,21 @@ def edit_pages(
             if doc.ActivePage.Index != page_index:
                 data["verification_error"] = f"CorelDRAW did not activate page {page_index}"
         else:
+            naming = action == "rename" or bool(names)
+            before_names = _page_names(doc) if naming else None
+            problem = None
             doc.BeginCommandGroup(f"Pages: {action}")
             try:
                 if action == "add":
                     first = doc.InsertPages(count, False, page_index) if page else doc.AddPages(count)
                     data["added_page_indices"] = list(range(first.Index, first.Index + count))
                     if doc.Pages.Count != before_count + count:
-                        data["verification_error"] = "The page count did not grow by count"
+                        problem = "The page count did not grow by count"
                     elif names:
                         problems = [_set_page_name(doc.Pages(index), new_name)
                                     for index, new_name in zip(data["added_page_indices"], names, strict=True)]
                         if problems := [problem for problem in problems if problem]:
-                            data["verification_error"] = f"Page names differ: {'; '.join(problems)}"
+                            problem = f"Page names differ: {'; '.join(problems)}"
                     # Adding pages activates the new page; keep the page that was active.
                     shifted = active_before + count if page and active_before > page_index else active_before
                     if doc.ActivePage.Index != shifted:
@@ -342,11 +367,11 @@ def edit_pages(
                         raise ValueError("Cannot delete the only page")
                     page.Delete()
                     if doc.Pages.Count != before_count - 1:
-                        data["verification_error"] = "The page count did not shrink by one"
+                        problem = "The page count did not shrink by one"
                 elif action == "rename":
                     data["previous_name"] = page.Name
                     if problem := _set_page_name(page, name):
-                        data["verification_error"] = f"Page name differs: {problem}"
+                        problem = f"Page name differs: {problem}"
                 else:
                     doc_unit = doc.Unit
                     page.SetSize(convert(width, unit, doc_unit, app), convert(height, unit, doc_unit, app))
@@ -354,9 +379,18 @@ def edit_pages(
                     data["requested"] = {"width": width, "height": height, "unit": unit}
                     tolerance = convert(_TOLERANCE_IN, "in", unit)
                     if abs(actual[0] - width) > tolerance or abs(actual[1] - height) > tolerance:
-                        data["verification_error"] = f"The page size reads back as {actual[0]} x {actual[1]} {unit}"
+                        problem = f"The page size reads back as {actual[0]} x {actual[1]} {unit}"
+            except Exception as exc:
+                if not naming:
+                    raise
+                problem = f"CorelDRAW refused the edit: {error_text(exc)}"
             finally:
                 doc.EndCommandGroup()
+            if problem and naming:
+                data.pop("added_page_indices", None)
+                data["rolled_back"], problem = _roll_back(doc, before_names, active_before, problem)
+            if problem:
+                data["verification_error"] = problem
         return {
             "action": action, **describe(target), **data, "page_count": doc.Pages.Count,
             "active_page": doc.ActivePage.Index, "pages": _pages(doc),
