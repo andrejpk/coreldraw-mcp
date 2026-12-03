@@ -169,6 +169,21 @@ undo(B)
 check("pages: delete is one undo step", direct(lambda: doc_of(B).Pages.Count) == 3)
 r = call("edit_pages", document_path=B, action="delete", page_index=9)
 check("pages: out-of-range page refused", not r["success"], r.get("error"))
+before_name = direct(lambda: doc_of(B).Pages(2).Name)
+r = call("edit_pages", document_path=B, action="rename", page_index=2, name=" Logo A · PC54 ")
+check("pages: rename page 2 (trimmed, read back through COM, every name returned)", r["success"]
+      and direct(lambda: doc_of(B).Pages(2).Name) == "Logo A · PC54"
+      and r["data"]["pages"][1]["name"] == "Logo A · PC54" and r["data"]["previous_name"] == before_name,
+      r.get("error"))
+undo(B)
+check("pages: rename is one undo step", direct(lambda: doc_of(B).Pages(2).Name) == before_name)
+r = call("edit_pages", document_path=B, action="rename", page_index=2, name="a\nb")
+check("pages: control characters in a name refused", not r["success"], r.get("error"))
+r = call("edit_pages", document_path=B, action="add", count=2, names=["Logo B", "Logo C"])
+check("pages: add names the new pages", r["success"]
+      and [p["name"] for p in r["data"]["pages"][-2:]] == ["Logo B", "Logo C"], r.get("error"))
+undo(B)
+check("pages: add with names is one undo step", direct(lambda: doc_of(B).Pages.Count) == 3)
 
 # Save
 r = call("save_document", document_path=A, save_as_path=SAVED)

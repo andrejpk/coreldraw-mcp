@@ -55,7 +55,7 @@ MCP Server 默认 `stdio` 传输，设 `MCP_TRANSPORT=streamable-http` 启动 HT
 
 ```
 ruff check server/      # lint（line-length=120, py311, E/F/I/N/W）
-python -m unittest discover -s server -p "test_[ca]*.py"   # test_connection.py, test_autostart.py
+python -m unittest discover -s server -p "test_[!e]*.py"   # every unit test (COM faked), not test_e2e.py
 python server/test_e2e.py      # 端到端测试（需 Windows + CorelDRAW 运行中）
 ```
 

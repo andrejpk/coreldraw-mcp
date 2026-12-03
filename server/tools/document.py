@@ -2,6 +2,7 @@
 
 import ntpath
 import os
+import unicodedata
 from typing import Literal
 
 from core.connection import error_text, get_connection
@@ -230,36 +231,124 @@ def create_document(width: float, height: float, unit: str = "mm", save_as_path:
     return respond(conn.safe_call(run))
 
 
-_PAGE_ACTIONS = ("add", "delete", "resize", "activate")
+_PAGE_ACTIONS = ("add", "delete", "resize", "activate", "rename")
+# CorelDRAW documents no limit for Page.Name; 255 keeps names readable in the page tabs and in every file format.
+_PAGE_NAME_MAX = 255
+
+
+def page_name(value) -> str:
+    """A page name with surrounding spaces trimmed; raises ValueError when it has control characters (checked
+    before trimming), or is empty or too long."""
+    if not isinstance(value, str):
+        raise ValueError("A page name must be a string")
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError(f"A page name must not contain control characters (tab, newline...): {value!r}")
+    name = value.strip(" ")
+    if not name:
+        raise ValueError("A page name must not be empty")
+    if len(name) > _PAGE_NAME_MAX:
+        raise ValueError(f"A page name must be at most {_PAGE_NAME_MAX} characters ({len(name)} given)")
+    return name
+
+
+def _set_page_name(page, name):
+    """Set a page's name and read it back; returns the read-back mismatch, or None."""
+    page.Name = name
+    actual = page.Name
+    return None if actual == name else f"page {page.Index} name reads back as {actual!r}, not {name!r}"
+
+
+def _page_names(doc):
+    return [doc.Pages(index).Name for index in range(1, doc.Pages.Count + 1)]
+
+
+def _roll_back(doc, before, active_before, problem):
+    """Undo a failed naming edit (its command group is closed) and check the pages are as before.
+
+    Undo runs only when the pages changed, so an edit that changed nothing never undoes an earlier step.
+    Returns (rolled_back, message).
+    """
+    if _page_names(doc) == before:
+        return True, f"{problem}. Nothing changed"
+    doc.Undo(1)
+    after = _page_names(doc)
+    if active_before <= doc.Pages.Count and doc.ActivePage.Index != active_before:
+        doc.Pages(active_before).Activate()
+    if after == before:
+        return True, f"{problem}. The edit was undone; the pages are as before"
+    return False, (f"{problem}. Undo did not restore the pages: before {before}, now {after}; inspect them and "
+                   "call undo if needed")
+
+
+def _match_page_sizes(doc, indices, size, app):
+    """Give each page ``size`` (document units), calling SetSize where its size reads back differently (it also sets
+    the orientation); returns the pages whose size still differs."""
+    tolerance = convert(_TOLERANCE_IN, "in", doc.Unit, app)
+
+    def differs(page):
+        return abs(page.SizeWidth - size[0]) > tolerance or abs(page.SizeHeight - size[1]) > tolerance
+
+    problems = []
+    for index in indices:
+        page = doc.Pages(index)
+        if differs(page):
+            page.SetSize(*size)
+            if differs(page):
+                problems.append(f"page {index} reads back as {page.SizeWidth} x {page.SizeHeight}, not "
+                                f"{size[0]} x {size[1]} {unit_name(doc.Unit)}")
+    return problems
 
 
 def edit_pages(
     document_path: str,
-    action: Literal["add", "delete", "resize", "activate"],
+    action: Literal["add", "delete", "resize", "activate", "rename"],
     page_index: int | None = None,
     count: int = 1,
     width: float | None = None,
     height: float | None = None,
     unit: str | None = None,
+    name: str | None = None,
+    names: list[str] | None = None,
 ) -> ToolResult:
-    """Add, delete, resize or activate pages; never changes the document unit. Returns every page's size.
+    """Add, delete, resize, activate or rename pages; never changes the document unit. Returns every page's
+    index, name and size.
 
-    add: count (1-100) pages at the end, or after page_index. delete: page_index (not the only page).
-    resize: page_index to width x height in unit. activate: make page_index active. Edits are one undo step.
+    add: count (1-100) pages at the end, or after page_index, sized like the page they follow (width x height in
+    unit to choose); names (optional, count entries) names them.
+    delete: page_index (not the only page). resize: page_index to width x height in unit. activate: make
+    page_index active. rename: page_index to name. Names: 1-255 characters, no control characters, spaces
+    trimmed. Edits are one undo step; a failed rename or named add is undone.
     """
     if action not in _PAGE_ACTIONS:
         return ToolResult.fail(f"action must be one of {', '.join(_PAGE_ACTIONS)}")
-    if action in ("delete", "resize", "activate") and page_index is None:
+    if action in ("delete", "resize", "activate", "rename") and page_index is None:
         return ToolResult.fail(f"action={action} needs page_index")
     if action == "add" and not 1 <= count <= 100:
         return ToolResult.fail("count must be between 1 and 100")
-    if action == "resize":
+    sized = action == "resize" or (action == "add" and (width, height, unit) != (None, None, None))
+    if sized:
         if width is None or height is None or unit is None or not (width > 0 and height > 0):
-            return ToolResult.fail("resize needs positive width and height and a unit")
+            return ToolResult.fail(f"{action} needs positive width and height and a unit"
+                                   + (" (or none of them, to match the page they follow)" if action == "add" else ""))
         try:
             unit_code(unit)
         except ValueError as exc:
             return ToolResult.fail(str(exc))
+    if name is not None and action != "rename":
+        return ToolResult.fail("name is for action=rename; use names to name pages you add")
+    if names is not None and action != "add":
+        return ToolResult.fail("names is for action=add; use action=rename with name for an existing page")
+    try:
+        if action == "rename":
+            if name is None:
+                return ToolResult.fail("action=rename needs name")
+            name = page_name(name)
+        if names is not None:
+            if not isinstance(names, list) or len(names) != count:
+                return ToolResult.fail(f"names must list exactly count ({count}) names")
+            names = [page_name(value) for value in names]
+    except ValueError as exc:
+        return ToolResult.fail(str(exc))
     conn = get_connection()
 
     def run():
@@ -276,13 +365,32 @@ def edit_pages(
             if doc.ActivePage.Index != page_index:
                 data["verification_error"] = f"CorelDRAW did not activate page {page_index}"
         else:
+            naming = action == "rename" or bool(names)
+            before_names = _page_names(doc) if naming else None
+            problem = None
             doc.BeginCommandGroup(f"Pages: {action}")
             try:
                 if action == "add":
-                    first = doc.InsertPages(count, False, page_index) if page else doc.AddPages(count)
+                    # AddPages/InsertPages use the document's default page size, not the neighbouring page's, so a
+                    # landscape page gets portrait neighbours; the Ex forms take the size (in document units).
+                    doc_unit = doc.Unit
+                    if sized:
+                        size = (convert(width, unit, doc_unit, app), convert(height, unit, doc_unit, app))
+                    else:
+                        reference = page or doc.Pages(before_count)
+                        size = (reference.SizeWidth, reference.SizeHeight)
+                    first = (doc.InsertPagesEx(count, False, page_index, *size) if page
+                             else doc.AddPagesEx(count, *size))
                     data["added_page_indices"] = list(range(first.Index, first.Index + count))
                     if doc.Pages.Count != before_count + count:
-                        data["verification_error"] = "The page count did not grow by count"
+                        problem = "The page count did not grow by count"
+                    elif problems := _match_page_sizes(doc, data["added_page_indices"], size, app):
+                        problem = f"Page sizes differ: {'; '.join(problems)}"
+                    elif names:
+                        problems = [_set_page_name(doc.Pages(index), new_name)
+                                    for index, new_name in zip(data["added_page_indices"], names, strict=True)]
+                        if problems := [problem for problem in problems if problem]:
+                            problem = f"Page names differ: {'; '.join(problems)}"
                     # Adding pages activates the new page; keep the page that was active.
                     shifted = active_before + count if page and active_before > page_index else active_before
                     if doc.ActivePage.Index != shifted:
@@ -292,7 +400,11 @@ def edit_pages(
                         raise ValueError("Cannot delete the only page")
                     page.Delete()
                     if doc.Pages.Count != before_count - 1:
-                        data["verification_error"] = "The page count did not shrink by one"
+                        problem = "The page count did not shrink by one"
+                elif action == "rename":
+                    data["previous_name"] = page.Name
+                    if problem := _set_page_name(page, name):
+                        problem = f"Page name differs: {problem}"
                 else:
                     doc_unit = doc.Unit
                     page.SetSize(convert(width, unit, doc_unit, app), convert(height, unit, doc_unit, app))
@@ -300,9 +412,18 @@ def edit_pages(
                     data["requested"] = {"width": width, "height": height, "unit": unit}
                     tolerance = convert(_TOLERANCE_IN, "in", unit)
                     if abs(actual[0] - width) > tolerance or abs(actual[1] - height) > tolerance:
-                        data["verification_error"] = f"The page size reads back as {actual[0]} x {actual[1]} {unit}"
+                        problem = f"The page size reads back as {actual[0]} x {actual[1]} {unit}"
+            except Exception as exc:
+                if not naming:
+                    raise
+                problem = f"CorelDRAW refused the edit: {error_text(exc)}"
             finally:
                 doc.EndCommandGroup()
+            if problem and naming:
+                data.pop("added_page_indices", None)
+                data["rolled_back"], problem = _roll_back(doc, before_names, active_before, problem)
+            if problem:
+                data["verification_error"] = problem
         return {
             "action": action, **describe(target), **data, "page_count": doc.Pages.Count,
             "active_page": doc.ActivePage.Index, "pages": _pages(doc),
