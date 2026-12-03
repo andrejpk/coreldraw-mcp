@@ -280,6 +280,25 @@ def _roll_back(doc, before, active_before, problem):
                    "call undo if needed")
 
 
+def _match_page_sizes(doc, indices, size, app):
+    """Give each page ``size`` (document units), calling SetSize where its size reads back differently (it also sets
+    the orientation); returns the pages whose size still differs."""
+    tolerance = convert(_TOLERANCE_IN, "in", doc.Unit, app)
+
+    def differs(page):
+        return abs(page.SizeWidth - size[0]) > tolerance or abs(page.SizeHeight - size[1]) > tolerance
+
+    problems = []
+    for index in indices:
+        page = doc.Pages(index)
+        if differs(page):
+            page.SetSize(*size)
+            if differs(page):
+                problems.append(f"page {index} reads back as {page.SizeWidth} x {page.SizeHeight}, not "
+                                f"{size[0]} x {size[1]} {unit_name(doc.Unit)}")
+    return problems
+
+
 def edit_pages(
     document_path: str,
     action: Literal["add", "delete", "resize", "activate", "rename"],
@@ -294,7 +313,8 @@ def edit_pages(
     """Add, delete, resize, activate or rename pages; never changes the document unit. Returns every page's
     index, name and size.
 
-    add: count (1-100) pages at the end, or after page_index; names (optional, count entries) names them.
+    add: count (1-100) pages at the end, or after page_index, sized like the page they follow (width x height in
+    unit to choose); names (optional, count entries) names them.
     delete: page_index (not the only page). resize: page_index to width x height in unit. activate: make
     page_index active. rename: page_index to name. Names: 1-255 characters, no control characters, spaces
     trimmed. Edits are one undo step; a failed rename or named add is undone.
@@ -305,9 +325,11 @@ def edit_pages(
         return ToolResult.fail(f"action={action} needs page_index")
     if action == "add" and not 1 <= count <= 100:
         return ToolResult.fail("count must be between 1 and 100")
-    if action == "resize":
+    sized = action == "resize" or (action == "add" and (width, height, unit) != (None, None, None))
+    if sized:
         if width is None or height is None or unit is None or not (width > 0 and height > 0):
-            return ToolResult.fail("resize needs positive width and height and a unit")
+            return ToolResult.fail(f"{action} needs positive width and height and a unit"
+                                   + (" (or none of them, to match the page they follow)" if action == "add" else ""))
         try:
             unit_code(unit)
         except ValueError as exc:
@@ -349,10 +371,21 @@ def edit_pages(
             doc.BeginCommandGroup(f"Pages: {action}")
             try:
                 if action == "add":
-                    first = doc.InsertPages(count, False, page_index) if page else doc.AddPages(count)
+                    # AddPages/InsertPages use the document's default page size, not the neighbouring page's, so a
+                    # landscape page gets portrait neighbours; the Ex forms take the size (in document units).
+                    doc_unit = doc.Unit
+                    if sized:
+                        size = (convert(width, unit, doc_unit, app), convert(height, unit, doc_unit, app))
+                    else:
+                        reference = page or doc.Pages(before_count)
+                        size = (reference.SizeWidth, reference.SizeHeight)
+                    first = (doc.InsertPagesEx(count, False, page_index, *size) if page
+                             else doc.AddPagesEx(count, *size))
                     data["added_page_indices"] = list(range(first.Index, first.Index + count))
                     if doc.Pages.Count != before_count + count:
                         problem = "The page count did not grow by count"
+                    elif problems := _match_page_sizes(doc, data["added_page_indices"], size, app):
+                        problem = f"Page sizes differ: {'; '.join(problems)}"
                     elif names:
                         problems = [_set_page_name(doc.Pages(index), new_name)
                                     for index, new_name in zip(data["added_page_indices"], names, strict=True)]
