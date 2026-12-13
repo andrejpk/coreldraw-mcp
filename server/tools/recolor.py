@@ -5,6 +5,11 @@ RGB by components (with a tolerance), or registration. A real run is one undo st
 applied through ShapeRanges (thousands of shapes per COM call), text runs per character range, fountain stops
 and effect colors per object. Afterwards the scope is walked again: every change is read back, and anything
 that still matches is reported with the reason it could not change.
+
+Locked master layers (CorelDRAW's special Guides layer included) change only with include_locked_layers. Inside
+the command group each such layer is unlocked (``Layer.Editable``), edited and locked again; a layer that cannot
+be unlocked is written directly, which CorelDRAW's object model often allows on a locked layer. Objects neither
+way changes are reported per object with both reasons, and the layer's lock is read back afterwards.
 """
 
 from __future__ import annotations
@@ -174,10 +179,10 @@ def _value_runs(chars, type_index, value_index, uniform):
 
 # --- planning -----------------------------------------------------------------------------------------------
 
-def _reason(use, to_none, include_master):
+def _reason(use, to_none, include_master, include_locked=False):
     view, entry = use.view, use.entry
     if view.master and include_master:
-        reason = None if view.editable else "on a locked layer"
+        reason = None if view.editable or include_locked else "on a locked layer (add include_locked_layers)"
     else:
         reason = _refusal(view, entry, bitmap_ok=False)
     if reason:
@@ -281,6 +286,128 @@ def _group(items, max_ids):
 
 
 # --- applying -----------------------------------------------------------------------------------------------
+
+@dataclass
+class _Lock:
+    """A locked master layer with planned changes, and how the edit got past its lock."""
+
+    view: object
+    special: bool | None
+    ids: set = field(default_factory=set)  # StaticIDs with planned changes
+    method: str | None = None  # unlocked | direct
+    unlock_error: str | None = None
+    write_error: str | None = None
+    locked_after: bool | None = None
+    relock_error: str | None = None
+
+    def describe(self, dry_run):
+        record = {"layer": self.view.name, "special": self.special, "objects": len(self.ids)}
+        if dry_run:
+            record["how"] = "unlocked for the edit and locked again (written directly if it cannot be unlocked)"
+            return record
+        record["method"] = self.method
+        for name in ("unlock_error", "write_error", "relock_error"):
+            if getattr(self, name):
+                record[name] = getattr(self, name)
+        record["locked_after"] = self.locked_after
+        return record
+
+    def reason(self):
+        """Why an object on this layer did not change, or None when the failure is not the lock's."""
+        name = self.view.name
+        if self.method == "unlocked":
+            return f"on locked layer {name}: unlocked for the edit, but writing failed ({self.write_error})" \
+                if self.write_error else None
+        written = f"writing directly failed ({self.write_error})" if self.write_error \
+            else "writing directly did not change it"
+        return f"on locked layer {name}: it could not be unlocked ({self.unlock_error}) and {written}"
+
+
+def _locks(plan):
+    """A _Lock per locked master layer with planned changes, in plan order."""
+    found = {}
+    for use, _ in plan:
+        view = use.view
+        if not view.master or view.editable:
+            continue
+        lock = found.get(id(view))
+        if lock is None:
+            try:
+                special = bool(view.layer.IsSpecialLayer)
+            except Exception:
+                special = None
+            lock = found[id(view)] = _Lock(view, special)
+        lock.ids.add(use.entry.shape_id)
+    return list(found.values())
+
+
+def _error_text(exc):
+    return str(exc).strip() or type(exc).__name__
+
+
+def _unlock(lock):
+    """Try ``Layer.Editable = True``; method is "unlocked" when it reads back true, else "direct"."""
+    layer = lock.view.layer
+    try:
+        layer.Editable = True
+        if bool(layer.Editable):
+            lock.method = "unlocked"
+            return
+        lock.unlock_error = "Editable stayed false"
+    except Exception as exc:
+        lock.unlock_error = _error_text(exc)
+    lock.method = "direct"
+
+
+def _relock(lock):
+    """Lock the layer again (whatever the unlock attempt left) and read the lock back."""
+    layer = lock.view.layer
+    try:
+        if bool(layer.Editable):
+            layer.Editable = False
+        lock.locked_after = not bool(layer.Editable)
+    except Exception as exc:
+        lock.relock_error = _error_text(exc)
+        lock.locked_after = None
+
+
+def _apply_all(doc, plan, locks):
+    """Apply the plan inside the caller's command group: unlocked layers first, then each locked master layer
+    unlocked (or written directly), edited and locked again. A locked layer's write error is kept on its _Lock
+    (its objects are classified after the read-back); any other error propagates."""
+    locked = {id(lock.view) for lock in locks}
+    _apply(doc, [item for item in plan if id(item[0].view) not in locked])
+    for lock in locks:
+        items = [item for item in plan if item[0].view is lock.view]
+        try:
+            _unlock(lock)
+            _apply(doc, items)
+        except Exception as exc:
+            lock.write_error = _error_text(exc)
+        finally:
+            _relock(lock)
+
+
+def _settle_locks(problems, locks):
+    """Split read-back problems: objects a lock kept from changing become refusals ({reason: [records]}); a lock
+    not restored becomes a problem."""
+    by_layer = {lock.view.name: lock for lock in locks}
+    kept, refused = [], defaultdict(list)
+    for problem in problems:
+        lock = by_layer.get(problem.get("layer")) if problem.get("page") is None else None
+        reason = lock.reason() if lock is not None else None
+        if reason:
+            refused[reason].append({key: value for key, value in problem.items() if key not in ("expected", "actual")})
+        else:
+            kept.append(problem)
+    for lock in locks:
+        if lock.locked_after is not True:
+            kept.append({"layer": lock.view.name, "part": "layer", "problem": "the layer's lock was not restored; "
+                         "lock it with undo or in CorelDRAW", "expected": {"locked": True},
+                         "actual": {"locked": lock.locked_after, **({"error": lock.relock_error}
+                                                                   if lock.relock_error else {})}})
+    return kept, refused
+
 
 def _apply(doc, plan):
     """Apply [(use, resolved)] inside the caller's command group."""
@@ -401,6 +528,7 @@ def replace_color(
     layers: list[str] | None = None,
     tolerance: float = 0.0,
     include_master_layers: bool = False,
+    include_locked_layers: bool = False,
     dry_run: bool = True,
     max_ids: int = 200,
 ) -> ToolResult:
@@ -410,9 +538,11 @@ def replace_color(
     PANTONE prefix, case and punctuation, at any tint unless from_color gives one; a spot without a tint keeps
     each object's tint. CMYK/RGB match within tolerance. parts: fill, outline, text (per character run),
     fountain_stops, effects (contour and drop-shadow colors). Master layers change only with
-    include_master_layers. dry_run=True lists what would change (per part, old and new color, up to max_ids IDs)
-    and what cannot change and why. dry_run=False applies it as one undo step, verifies every change and
-    lists anything that still matches (remaining).
+    include_master_layers; locked master layers (the special Guides layer too) also need include_locked_layers:
+    each is unlocked for the edit and locked again, or written directly if it cannot be unlocked (locked_layers
+    says which). dry_run=True lists what would change (per part, old and new color, up to max_ids IDs) and what
+    cannot change and why. dry_run=False applies it as one undo step, verifies every change and lists anything
+    that still matches (remaining).
     """
     started = time.monotonic()
     wanted_parts = list(dict.fromkeys(parts)) if parts else list(_PARTS)
@@ -420,6 +550,8 @@ def replace_color(
         return ToolResult.fail(f"parts must be among {', '.join(_PARTS)}")
     if not 0 <= max_ids <= 100000:
         return ToolResult.fail("max_ids must be between 0 and 100000")
+    if include_locked_layers and not include_master_layers:
+        return ToolResult.fail("include_locked_layers applies to master layers: pass include_master_layers=true too")
     try:
         from_spec = colorspec.parse(from_color)
         to_spec = colorspec.parse(to_color)
@@ -457,7 +589,7 @@ def replace_color(
             targets = _Targets(app, doc, scope, to_spec, source)
             plan, refused, generated = [], defaultdict(list), []
             for use in matched:
-                reason = _reason(use, to_spec.kind == "none", include_master_layers)
+                reason = _reason(use, to_spec.kind == "none", include_master_layers, include_locked_layers)
                 if reason:
                     (generated if use.entry.effect is not None else refused[reason]).append(use)
                     continue
@@ -473,7 +605,8 @@ def replace_color(
                 if control is not None and (id(use.view), control) in changed_controls:
                     follows.append({**_label(use), "effect_control_id": control})
                 else:
-                    refused[_reason(use, False, include_master_layers) + _effect_hint(use, before, wanted_parts)].append(use)
+                    refused[_reason(use, False, include_master_layers, include_locked_layers)
+                            + _effect_hint(use, before, wanted_parts)].append(use)
             for page_index, view, entry, reason in before.skipped:
                 refused[reason].append(_Use(page_index, view, entry, "text"))
             report = {
@@ -491,18 +624,27 @@ def replace_color(
                 "not_changed": [{"reason": reason, "count": len(uses),
                                  "ids": [_label(use) for use in uses[:max_ids]]} for reason, uses in refused.items()],
             }
+            locks = _locks(plan)
+            if locks:
+                report["locked_layers"] = [lock.describe(True) for lock in locks]
             if dry_run or not plan:
                 report["seconds"] = round(time.monotonic() - started, 2)
                 return report
             try:
                 with _command_group(doc, "MCP replace_color"):
-                    _apply(doc, plan)
+                    _apply_all(doc, plan, locks)
             except Exception as exc:
                 raise RuntimeError(f"{exc}. Some changes may have been applied: they form one undo step "
                                    "(call undo once), then inspect before retrying") from exc
             invalidate(actual_path)
             _, problems, remaining = _verify(doc, scope, layers, wanted_parts, before, plan, matcher, unit)
             report["verified"] = len(plan) - len(problems)
+            if locks:
+                report["locked_layers"] = [lock.describe(False) for lock in locks]
+                problems, kept_by_lock = _settle_locks(problems, locks)
+                for reason, records in kept_by_lock.items():
+                    report["not_changed"].append({"reason": reason, "count": len(records), "ids": records[:max_ids]})
+                    report["summary"]["not_changed"] += len(records)
             report["remaining"] = {"count": len(remaining), "ids": [_label(use) for use in remaining[:max_ids]]}
             if problems:
                 report["verification_errors"] = problems[:max(max_ids, 20)]
