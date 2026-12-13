@@ -28,6 +28,7 @@ class FakeLayer:
         self.fail_ids = {}  # shape ID or (shape ID, stop index) -> error message its write raises
         self.read_failures = 0  # reads of Editable that raise before reads work again
         self.read_failures_on_write_error = 0  # read_failures armed by the first write error
+        self.unreadable = set()  # shape IDs the read-back (fresh scan) cannot read
 
     @property
     def Editable(self):  # noqa: N802 (COM name)
@@ -89,18 +90,25 @@ class FakeRange:
         self.view, self.ids = view, [entry.shape_id for entry in entries]
         self.Count = len(self.ids)
 
+    def Item(self, index):  # noqa: N802 (COM name)
+        layer, shape_id = self.view.layer, self.ids[index - 1]
+        return SimpleNamespace(Outline=SimpleNamespace(SetNoOutline=lambda: layer.write(shape_id, None)))
+
 
 class FakeDoc:
     def __init__(self):
         self.Pages = SimpleNamespace(Count=1)
         self.Unit = 1
         self.groups = []
+        self.end_error = None  # EndCommandGroup raises this
 
     def BeginCommandGroup(self, label):  # noqa: N802
         self.groups.append(["begin", label])
 
     def EndCommandGroup(self):  # noqa: N802
         self.groups.append(["end"])
+        if self.end_error:
+            raise RuntimeError(self.end_error)
 
 
 class FakeConnection:
@@ -115,19 +123,24 @@ class FakeConnection:
 class FakeTargets:
     fixed, info, carry_tint = None, {}, False
 
-    def __init__(self, *args):
-        self.registration = colorspec.Resolved(colorspec.Spec("registration"), REGISTRATION,
-                                               {"ink": "Registration", "kind": "registration"}, {})
+    def __init__(self, app, doc, pages, spec, from_spec):
+        if spec.kind == "none":
+            self.target = colorspec.Resolved(spec, None, dict(colorspec.NONE), {})
+        else:
+            self.target = colorspec.Resolved(colorspec.Spec("registration"), REGISTRATION,
+                                             {"ink": "Registration", "kind": "registration"}, {})
 
     def resolved(self, use):
-        return self.registration
+        return self.target
 
 
 class LockedGuidesTests(unittest.TestCase):
     def setUp(self):
         self.doc = FakeDoc()
-        self.guides = FakeLayer("Guides", special=True, unlockable=False)
+        self.guides = FakeLayer("Guides", special=True, unlockable=False, printable=False)
         self.art = FakeLayer("Layer 1", master=False, editable=True)
+        self.layers = [self.guides, self.art]
+        self.fresh_scan_error = None  # the read-back scan (fresh=True) raises this
         self.guides.colors.update({"11": GUIDE_BLUE, "12": GUIDE_BLUE})
         self.art.colors.update({"21": GUIDE_BLUE})
         patches = [
@@ -148,16 +161,24 @@ class LockedGuidesTests(unittest.TestCase):
 
     def scan(self, doc, pages, layers, parts, fresh=False):
         """What _scan reads: each layer's outline colors and its lock, as they are now."""
+        if fresh and self.fresh_scan_error:
+            raise RuntimeError(self.fresh_scan_error)
         result = recolor._Scan()
-        for layer in (self.guides, self.art):
+        for layer in self.layers:
+            if layers is not None and layer.Name not in layers:
+                continue
             view = SimpleNamespace(name=layer.Name, master=layer.Master, editable=layer._editable, layer=layer,
                                    printable=layer.Printable)
             result.layers.add(layer.Name)
             for shape_id, value in layer.colors.items():
+                if fresh and shape_id in layer.unreadable:  # the read-back cannot read it
+                    continue
+                result.read.add((0 if layer.Master else 1, shape_id))
                 entry = Entry((int(shape_id),), None, shape_id, None, _CURVE)
-                if "outline" in parts:
+                if "outline" in parts and value is not None:  # no outline: no outline use
                     result.uses.append(recolor._Use(1, view, entry, "outline", (), value))
             for shape_id, values in layer.stops.items():
+                result.read.add((0 if layer.Master else 1, shape_id))
                 entry = Entry((int(shape_id),), None, shape_id, None, _CURVE)
                 if "fountain_stops" in parts:
                     for index, value in enumerate(values):
@@ -172,7 +193,8 @@ class LockedGuidesTests(unittest.TestCase):
         if options.get("include_locked_layers"):
             options.setdefault("layers", ["Guides", "Layer 1"])
         options.setdefault("parts", ["outline"])
-        return recolor.replace_color("C:/job.cdr", "rgb(51,116,169)", "registration", **options)
+        to_color = options.pop("to_color", "registration")
+        return recolor.replace_color("C:/job.cdr", "rgb(51,116,169)", to_color, **options)
 
     def not_changed(self, result):
         return {item["reason"]: sorted(record["id"] for record in item["ids"]) for item in result.data["not_changed"]}
@@ -194,9 +216,9 @@ class LockedGuidesTests(unittest.TestCase):
     def test_dry_run_lists_locked_guides_as_would_change_and_touches_nothing(self):
         result = self.replace(include_master_layers=True, include_locked_layers=True)
         self.assertTrue(result.success)
-        self.assertEqual(result.data["summary"]["changes"], 3)
-        self.assertEqual(result.data["summary"]["not_changed"], 0)
-        self.assertEqual(sorted(result.data["changes"][0]["ids"]), ["11", "12", "21"])
+        self.assertEqual(result.data["summary"]["changes"], 2)
+        self.assertEqual(result.data["summary"]["not_changed"], 1)  # Layer 1 is a page layer: not a guide layer
+        self.assertEqual(sorted(result.data["changes"][0]["ids"]), ["11", "12"])
         self.assertEqual(result.data["locked_layers"][0]["layer"], "Guides")
         self.assertIs(result.data["locked_layers"][0]["special"], True)
         self.assertEqual(result.data["locked_layers"][0]["objects"], 2)
@@ -213,7 +235,8 @@ class LockedGuidesTests(unittest.TestCase):
         self.assertEqual(self.doc.groups, [["begin", "MCP replace_color"], ["end"]])
         lock = result.data["locked_layers"][0]
         self.assertEqual((lock["method"], lock["locked_after"]), ("unlocked", True))
-        self.assertEqual(result.data["verified"], 3)
+        self.assertEqual(result.data["verified"], 2)
+        self.assertEqual(result.data["undo"], {"one_step": True})
 
     def test_a_special_layer_that_cannot_be_unlocked_is_written_directly(self):
         result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False)
@@ -225,31 +248,28 @@ class LockedGuidesTests(unittest.TestCase):
         lock = result.data["locked_layers"][0]
         self.assertEqual((lock["method"], lock["locked_after"]), ("direct", True))
         self.assertIn("cannot be unlocked", lock["unlock_error"])
-        self.assertEqual(result.data["remaining"]["count"], 0)
+        self.assertEqual([r["id"] for r in result.data["remaining"]["ids"]], ["21"])  # page layer: refused
 
-    def test_objects_neither_way_changes_are_refused_per_object_and_the_rest_applies(self):
+    def test_objects_neither_way_changes_fail_the_call_with_the_lock_reason(self):
         self.guides.direct = False
         result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False)
-        self.assertTrue(result.success, result.error)
-        self.assertEqual(self.art.colors["21"], REGISTRATION)
+        self.assertFalse(result.success)
         self.assertEqual(self.guides.colors["11"], GUIDE_BLUE)
-        (reason, ids), = self.not_changed(result).items()
-        self.assertEqual(ids, ["11", "12"])
-        self.assertIn("could not be unlocked (Special layers cannot be unlocked)", reason)
-        self.assertIn("writing directly failed (The layer is locked)", reason)
-        self.assertEqual(result.data["summary"]["not_changed"], 2)
-        self.assertEqual(result.data["remaining"]["count"], 2)
-        self.assertNotIn("verification_errors", result.data)
+        failures = result.data["write_failures"]
+        self.assertEqual(sorted(f["id"] for f in failures), ["11", "12"])
+        self.assertEqual({f["write_error"] for f in failures}, {"The layer is locked"})
+        self.assertIn("could not be unlocked (Special layers cannot be unlocked)", failures[0]["lock"])
+        self.assertEqual(result.data["remaining"]["count"], 3)  # 11, 12 and the refused page-layer 21
         self.assertFalse(self.guides.Editable)
         self.assertEqual(self.doc.groups, [["begin", "MCP replace_color"], ["end"]])
 
-    def test_a_direct_write_that_does_not_take_is_refused_not_hidden(self):
+    def test_a_direct_write_that_does_not_take_fails_the_call(self):
         self.guides.sticks = False
         result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False)
-        self.assertTrue(result.success, result.error)
-        (reason, ids), = self.not_changed(result).items()
-        self.assertEqual(ids, ["11", "12"])
-        self.assertIn("writing directly did not change it", reason)
+        self.assertFalse(result.success)
+        problems = result.data["verification_errors"]
+        self.assertEqual(sorted(p["id"] for p in problems), ["11", "12"])
+        self.assertIn("writing directly did not change it", problems[0]["lock"])
 
     def test_a_lock_that_is_not_restored_fails_the_call(self):
         self.guides.unlockable, self.guides.relockable = True, False
@@ -349,19 +369,95 @@ class LockedGuidesTests(unittest.TestCase):
         self.assertEqual([(f["id"], f["write_error"]) for f in result.data["write_failures"]],
                          [("23", "Shape is a clone")])
 
-    def test_on_a_directly_written_layer_each_edit_is_attempted_and_refused_with_its_own_error(self):
-        """The guides layer cannot be unlocked: a fountain stop that raises is refused with its own error, and the
-        outline batch on the same layer is still written (never reported as a lock refusal unattempted)."""
+    def test_on_a_directly_written_layer_each_edit_is_attempted_and_fails_with_its_own_error(self):
+        """The guides layer cannot be unlocked: a fountain stop that raises fails the call with its own error, and
+        the outline batch on the same layer is still written."""
         self.guides.stops = {"13": [GUIDE_BLUE]}
         self.guides.fail_ids = {("13", 0): "Fountain stop is read-only"}
         result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False,
                               parts=["outline", "fountain_stops"])
+        self.assertFalse(result.success)
+        self.assertEqual(self.guides.colors, {"11": REGISTRATION, "12": REGISTRATION})
+        failure, = result.data["write_failures"]
+        self.assertEqual((failure["id"], failure["write_error"]), ("13", "Fountain stop is read-only"))
+        self.assertIn("writing directly failed (Fountain stop is read-only)", failure["lock"])
+        self.assertEqual(result.data["locked_layers"][0]["write_errors"], 1)
+
+    # --- review round 2 -------------------------------------------------------------------------------------
+
+    def test_include_locked_layers_writes_only_special_non_printing_master_layers(self):
+        """Whatever the dry run showed, the apply refuses a printable page layer named Guides and a locked,
+        printable master art layer: only the special, non-printing master Guides layer changes."""
+        page_guides = FakeLayer("Guides", master=False, editable=True, printable=True)
+        page_guides.colors["31"] = GUIDE_BLUE
+        artwork = FakeLayer("Printable Artwork", unlockable=True, printable=True)
+        artwork.colors["41"] = GUIDE_BLUE
+        self.layers += [page_guides, artwork]
+        result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False,
+                              layers=["Guides", "Printable Artwork"])
         self.assertTrue(result.success, result.error)
         self.assertEqual(self.guides.colors, {"11": REGISTRATION, "12": REGISTRATION})
-        (reason, ids), = self.not_changed(result).items()
-        self.assertEqual(ids, ["13"])
-        self.assertIn("writing directly failed (Fountain stop is read-only)", reason)
-        self.assertEqual(result.data["locked_layers"][0]["write_errors"], 1)
+        self.assertEqual((page_guides.colors["31"], artwork.colors["41"]), (GUIDE_BLUE, GUIDE_BLUE))
+        self.assertEqual((page_guides.writes, artwork.writes, artwork.editable_history), ([], [], []))
+        refused = self.not_changed(result)
+        self.assertEqual(sorted(i for ids in refused.values() for i in ids), ["31", "41"])
+        self.assertTrue(all(reason.startswith("not a guide layer") for reason in refused))
+        self.assertTrue(any("a page layer" in reason and "printable" in reason for reason in refused))
+        self.assertEqual([lock["layer"] for lock in result.data["locked_layers"]], ["Guides"])
+
+    def test_a_failed_verification_scan_still_reports_the_failed_relock(self):
+        self.guides.unlockable, self.guides.relockable = True, False
+        self.fresh_scan_error = "RPC server unavailable"
+        result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False)
+        self.assertFalse(result.success)
+        self.assertIn("Layer(s) Guides could not be locked again", result.error)
+        self.assertIn("Reading the result back failed (RPC server unavailable)", result.error)
+        self.assertIs(result.data["locked_layers"][0]["locked_after"], False)
+        self.assertEqual(result.data["verification_errors"][0]["layer"], "Guides")
+
+    def test_a_failed_direct_write_fails_the_call(self):
+        """Guides refuses to unlock; 11 is written directly and 12's write raises: the call fails."""
+        self.guides.fail_ids = {"12": "Object is busy"}
+        result = self.replace(include_master_layers=True, include_locked_layers=True, dry_run=False)
+        self.assertEqual(self.guides.colors["11"], REGISTRATION)
+        self.assertFalse(result.success)
+        failure, = result.data["write_failures"]
+        self.assertEqual((failure["id"], failure["write_error"], failure["verified"]), ("12", "Object is busy", False))
+        self.assertIn("1 edit(s) failed to write", result.error)
+
+    def test_an_unreadable_shape_after_removing_an_outline_is_unverified_not_removed(self):
+        self.art.colors["22"] = GUIDE_BLUE
+        self.art.fail_ids = {"22": "Object is busy"}
+        self.art.unreadable = {"22"}
+        result = self.replace(to_color="none", dry_run=False)
+        self.assertEqual(self.art.colors, {"21": None, "22": GUIDE_BLUE})
+        self.assertFalse(result.success)
+        problem, = result.data["verification_errors"]
+        self.assertEqual((problem["id"], problem["actual"]), ("22", {"kind": "unreadable"}))
+        self.assertEqual(result.data["verified"], 1)
+
+    def test_an_unreadable_shape_is_unverified_even_without_a_write_error(self):
+        self.art.colors["22"] = GUIDE_BLUE
+        self.art.unreadable = set()
+        original = self.art.write
+
+        def write(shape_id, value):
+            original(shape_id, value)
+            if shape_id == "22":
+                self.art.unreadable.add("22")
+        self.art.write = write
+        result = self.replace(to_color="none", dry_run=False)
+        self.assertFalse(result.success)
+        self.assertEqual([p["id"] for p in result.data["verification_errors"]], ["22"])
+
+    def test_an_unclosed_undo_group_does_not_promise_a_single_undo(self):
+        self.doc.end_error = "Command group mismatch"
+        result = self.replace(dry_run=False)
+        self.assertFalse(result.success)
+        self.assertEqual(result.data["undo"], {"one_step": False, "error": "Command group mismatch"})
+        self.assertIn("undo state is uncertain", result.error)
+        self.assertNotIn("undo once", result.error)
+        self.assertEqual(self.doc.groups, [["begin", "MCP replace_color"], ["end"]])
 
 
 if __name__ == "__main__":

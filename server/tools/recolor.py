@@ -7,16 +7,20 @@ and effect colors per object. Afterwards the scope is walked again: every change
 that still matches is reported with the reason it could not change.
 
 Locked master layers (CorelDRAW's special Guides layer included) change only with include_locked_layers, which
-also needs an explicit ``layers`` filter so a locked art layer is never swept in by accident. Inside the command
+also needs an explicit ``layers`` filter. With it the call writes only to special, non-printing master layers (the
+flags read live from each layer, whatever its name): page layers, printable layers and ordinary master layers in
+scope are refused, so the apply is safe on its own and a dry run is only a preview. Inside the command
 group each such layer is unlocked (``Layer.Editable``), edited and locked again; a layer that cannot be unlocked is
 written directly, which CorelDRAW's object model often allows on a locked layer. The relock is always written (in
 a finally, whatever the unlock or the edit did) and read back with bounded retries; a layer that stays unlocked
 fails the call by name. Objects neither way changes are reported per object with both reasons.
 
 Every write is isolated: a COM error on one fountain stop, effect color, text range or ShapeRange batch (retried
-shape by shape) is recorded against that edit and the rest still run. Failed edits are listed in write_failures
-(with the error, or why they were not attempted) and fail the call; nothing is reported as a lock refusal unless
-it was attempted on a layer that could not be unlocked.
+shape by shape) is recorded against that edit and the rest still run. Any failed write is listed in write_failures
+(with the error, or why it was not attempted) and fails the call; a shape that cannot be read back is unverified,
+never taken as changed. The lock outcome is reported, and fails the call by name, even when the read-back itself
+throws. A single undo is promised only when the command group was closed; otherwise the report says the undo state
+is uncertain.
 """
 
 from __future__ import annotations
@@ -37,7 +41,6 @@ from tools import inks, inspection
 from tools.colors import (
     _characters,
     _com_shape,
-    _command_group,
     _fill_state,
     _outline_range,
     _outline_state,
@@ -83,6 +86,7 @@ class _Scan:
     skipped: list = field(default_factory=list)  # (page, view, entry, reason): text runs not read
     layers: set = field(default_factory=set)
     controls: dict = field(default_factory=dict)  # (view id, effect group ID) -> control shape ID
+    read: set = field(default_factory=set)  # (page or 0 for master, shape ID) of shapes read without error
 
 
 def _views(doc, pages, layers, fresh):
@@ -119,6 +123,7 @@ def _scan_layer(scan, page_index, view, parts):
             for entry, row in zip(batch, inks._safe_read(view, batch, inks._PAINT), strict=True):
                 if row is None:
                     continue
+                scan.read.add((page_index if not view.master else 0, entry.shape_id))
                 (fill_type, fill), (outline_type, outline) = row
                 if fill_type == _UNIFORM and "fill" in parts:
                     add(_Use(page_index, view, entry, "fill", (), fill))
@@ -136,6 +141,7 @@ def _scan_layer(scan, page_index, view, parts):
             if story is None:
                 scan.skipped.append((page_index, view, entry, "text story unreadable"))
                 continue
+            scan.read.add((page_index if not view.master else 0, entry.shape_id))
             count, _, fill_type, fill = story
             if not count:
                 continue
@@ -188,8 +194,10 @@ def _value_runs(chars, type_index, value_index, uniform):
 
 # --- planning -----------------------------------------------------------------------------------------------
 
-def _reason(use, to_none, include_master, include_locked=False):
+def _reason(use, to_none, include_master, include_locked=False, guides=None):
     view, entry = use.view, use.entry
+    if include_locked and (refusal := (guides or _Guides()).refusal(view)):
+        return refusal
     if view.master and include_master:
         reason = None if view.editable or include_locked else "on a locked layer (add include_locked_layers)"
     else:
@@ -199,6 +207,32 @@ def _reason(use, to_none, include_master, include_locked=False):
     if to_none and use.part in ("fountain_stop", "effect"):
         return "a fountain stop or effect color cannot be none"
     return None
+
+
+class _Guides:
+    """Which layers include_locked_layers may write: special, non-printing master layers, read live from the COM
+    layer (not the cached structure) once per layer per call. Anything else, whatever its name, is refused."""
+
+    def __init__(self):
+        self.cache = {}
+
+    def refusal(self, view):
+        if id(view) not in self.cache:
+            self.cache[id(view)] = self._read(view)
+        return self.cache[id(view)]
+
+    @staticmethod
+    def _read(view):
+        rule = ("include_locked_layers changes only special, non-printing master layers such as Guides, whatever "
+                "the layer's name; recolor other layers in a separate call without it")
+        try:
+            layer = view.layer
+            master, special, printable = bool(layer.Master), bool(layer.IsSpecialLayer), bool(layer.Printable)
+        except Exception as exc:
+            return f"not a guide layer (its flags could not be read: {_error_text(exc)}): {rule}"
+        why = [text for text, bad in (("a page layer", not master), ("not a special layer", not special),
+                                      ("printable", printable)) if bad]
+        return f"not a guide layer ({', '.join(why)}): {rule}" if why else None
 
 
 def _spec_of_identity(identity):
@@ -421,33 +455,53 @@ def _apply_all(doc, plan, locks):
     return failures
 
 
-def _settle_locks(problems, locks, failures):
-    """Split read-back problems: objects a lock kept from changing become refusals ({reason: [records]}); a lock
-    not restored becomes a problem (and the loud verification_error message naming the layers, or None)."""
-    by_layer = {lock.view.name: lock for lock in locks}
-    kept, refused = [], defaultdict(list)
-    for problem in problems:
-        lock = by_layer.get(problem.get("layer")) if problem.get("page") is None else None
-        reason = lock.reason(failures.get(problem.get("_key"))) if lock is not None else None
-        if reason:
-            refused[reason].append({key: value for key, value in problem.items()
-                                    if key not in ("expected", "actual", "_key", "write_error")})
-        else:
-            kept.append(problem)
-    unlocked = []
+def _lock_problems(locks):
+    """A problem per lock not confirmed restored, and the loud message naming those layers (or None)."""
+    problems, unlocked = [], []
     for lock in locks:
         if lock.locked_after is not True:
             unlocked.append(lock.view.name)
-            kept.append({"layer": lock.view.name, "part": "layer", "problem": "the layer's lock was not restored; "
-                         "lock it with undo or in CorelDRAW", "expected": {"locked": True},
-                         "actual": {"locked": lock.locked_after, **({"error": lock.relock_error}
-                                                                   if lock.relock_error else {})}})
+            problems.append({"layer": lock.view.name, "part": "layer", "problem": "the layer's lock was not restored",
+                             "expected": {"locked": True},
+                             "actual": {"locked": lock.locked_after, **({"error": lock.relock_error}
+                                                                       if lock.relock_error else {})}})
     message = None
     if unlocked:
         message = (f"Layer(s) {', '.join(unlocked)} could not be locked again after the edit (see locked_layers): "
-                   "they are still editable. Call undo once to revert the edit, then check the layer's lock in "
-                   "CorelDRAW (list_layers) before retrying")
-    return kept, refused, message
+                   "they may still be editable. Lock them (set_layer_properties or in CorelDRAW) and confirm with "
+                   "list_layers before anything else.")
+    return problems, message
+
+
+class _Group:
+    """The edit's CorelDRAW command group. EndCommandGroup always runs once BeginCommandGroup did; ``closed`` says
+    whether it succeeded, so a single undo is promised only when it is true."""
+
+    def __init__(self, doc, label):
+        self.doc, self.label = doc, label
+        self.begun = self.closed = False
+        self.error = None
+
+    def __enter__(self):
+        self.doc.BeginCommandGroup(self.label)
+        self.begun = True
+        return self
+
+    def __exit__(self, *exc_info):
+        try:
+            self.doc.EndCommandGroup()
+            self.closed = True
+        except Exception as exc:
+            self.error = _error_text(exc)
+        return False
+
+    def undo_note(self):
+        if self.closed:
+            return "The edit is one undo step: call undo once to revert it."
+        return (f"The undo group could not be closed ({self.error}), so the undo state is uncertain: the changes may "
+                "be several undo steps or still inside an open group. Do not rely on a single undo: check CorelDRAW's "
+                "undo list (Edit > Undo) and save a copy before undoing, then re-check the colors and every layer's "
+                "lock (list_layers).")
 
 
 def _apply(doc, plan):
@@ -551,8 +605,11 @@ def _verify(doc, pages, layers, parts, before, plan, matcher, unit):
             continue
         candidates = [u for u in found[(use.key[0], use.entry.shape_id, use.part)] if u.where == use.where]
         actual = colorspec.identity(candidates[0].value) if candidates else dict(colorspec.NONE)
-        if use.part == "effect" and not candidates:
-            actual = {"kind": "unreadable"}
+        if not candidates and (use.part == "effect" or use.key[:2] not in after.read):
+            # Not read back (the shape could not be read): unverified, never taken as removed.
+            problems.append({**_label(use), "problem": "unverified: the shape could not be read back",
+                             "expected": resolved.identity, "actual": {"kind": "unreadable"}, "_key": use.key})
+            continue
         if not colorspec.same(actual, resolved.identity):
             problems.append({**_label(use), "expected": resolved.identity, "actual": actual, "_key": use.key})
     for (page_index, shape_id), items in text_changes.items():
@@ -620,11 +677,13 @@ def replace_color(
     include_master_layers; locked master layers (the special Guides layer too) also need include_locked_layers
     and an explicit layers list naming them (e.g. ["Guides"]): each is unlocked for the edit and locked again, or
     written directly if it cannot be unlocked (locked_layers says which); a layer left unlocked fails the call.
-    layers_matched lists every layer with matches and its flags (master, special, printable, locked): a page
-    layer can share a master layer's name, so check those flags in the dry run before applying.
+    With include_locked_layers only special, non-printing master layers are written (flags read live, whatever
+    the name); page layers, printable layers and other master layers in scope are refused. layers_matched lists
+    every layer with matches and its flags (master, special, printable, locked).
     dry_run=True lists what would change (per part, old and new color, up to max_ids IDs) and what cannot change
     and why. dry_run=False applies it as one undo step, verifies every change and lists anything that still
-    matches (remaining); edits whose write failed are listed in write_failures and fail the call.
+    matches (remaining); edits whose write failed are listed in write_failures and fail the call, a shape that
+    cannot be read back is unverified, and undo.one_step says whether a single undo reverts the edit.
     """
     started = time.monotonic()
     wanted_parts = list(dict.fromkeys(parts)) if parts else list(_PARTS)
@@ -674,8 +733,9 @@ def replace_color(
             matched = [use for use in before.uses if matcher.matches(use.value)]
             targets = _Targets(app, doc, scope, to_spec, source)
             plan, refused, generated = [], defaultdict(list), []
+            guides = _Guides()
             for use in matched:
-                reason = _reason(use, to_spec.kind == "none", include_master_layers, include_locked_layers)
+                reason = _reason(use, to_spec.kind == "none", include_master_layers, include_locked_layers, guides)
                 if reason:
                     (generated if use.entry.effect is not None else refused[reason]).append(use)
                     continue
@@ -691,7 +751,7 @@ def replace_color(
                 if control is not None and (id(use.view), control) in changed_controls:
                     follows.append({**_label(use), "effect_control_id": control})
                 else:
-                    refused[_reason(use, False, include_master_layers, include_locked_layers)
+                    refused[_reason(use, False, include_master_layers, include_locked_layers, guides)
                             + _effect_hint(use, before, wanted_parts)].append(use)
             for page_index, view, entry, reason in before.skipped:
                 refused[reason].append(_Use(page_index, view, entry, "text"))
@@ -717,43 +777,72 @@ def replace_color(
             if dry_run or not plan:
                 report["seconds"] = round(time.monotonic() - started, 2)
                 return report
+            group, failures, apply_error = _Group(doc, "MCP replace_color"), {}, None
             try:
-                with _command_group(doc, "MCP replace_color"):
+                with group:
                     failures = _apply_all(doc, plan, locks)
             except Exception as exc:
-                raise RuntimeError(f"{exc}. Some changes may have been applied: they form one undo step "
-                                   "(call undo once), then inspect before retrying") from exc
+                if not group.begun:
+                    raise RuntimeError(f"The undo group could not be started ({_error_text(exc)}); nothing was "
+                                       "changed") from exc
+                apply_error = exc
             invalidate(actual_path)
-            _, problems, remaining = _verify(doc, scope, layers, wanted_parts, before, plan, matcher, unit)
-            report["verified"] = len(plan) - len(problems)
-            for problem in problems:
-                if (error := failures.get(problem.get("_key"))) is not None:
-                    problem["write_error"] = error
-            loud = None
+            report["undo"] = {"one_step": group.closed, **({"error": group.error} if group.error else {})}
             if locks:
                 report["locked_layers"] = [lock.describe(False) for lock in locks]
-                problems, kept_by_lock, loud = _settle_locks(problems, locks, failures)
-                for reason, records in kept_by_lock.items():
-                    report["not_changed"].append({"reason": reason, "count": len(records), "ids": records[:max_ids]})
-                    report["summary"]["not_changed"] += len(records)
-            # Writes that raised and did not take (a lock refusal on a directly written layer is not_changed above).
-            write_failures = [{key: value for key, value in problem.items() if key not in ("_key", "expected")}
-                              for problem in problems if "write_error" in problem]
+            lock_problems, lock_message = _lock_problems(locks)
+            by_key = {use.key: use for use, _ in plan}
+            locks_by_view = {id(lock.view): lock for lock in locks}
+
+            def write_failures(unverified):
+                """Every edit whose write raised (or was not attempted): each fails the call."""
+                records = []
+                for key, error in failures.items():
+                    use = by_key[key]
+                    record = {**_label(use), "write_error": error, "verified": key not in unverified}
+                    lock = locks_by_view.get(id(use.view))
+                    if lock is not None and (why := lock.reason(error)):
+                        record["lock"] = why
+                    records.append(record)
+                if records:
+                    report["write_failures"] = records[:max(max_ids, 20)]
+                    report["summary"]["write_failures"] = len(records)
+                return records
+
+            try:
+                if apply_error is not None:
+                    raise apply_error
+                _, problems, remaining = _verify(doc, scope, layers, wanted_parts, before, plan, matcher, unit)
+            except Exception as exc:
+                stage = "The edit stopped" if apply_error is not None else "Reading the result back failed"
+                write_failures(set(by_key))
+                if lock_problems:
+                    report["verification_errors"] = lock_problems
+                report["verification_error"] = " ".join(filter(None, [
+                    lock_message, f"{stage} ({_error_text(exc)}): every change is unverified and some may have been "
+                    "applied; inspect before retrying.", group.undo_note()]))
+                report["seconds"] = round(time.monotonic() - started, 2)
+                return report
+            report["verified"] = len(plan) - len(problems)
+            unverified = {problem.get("_key") for problem in problems}
             for problem in problems:
-                problem.pop("_key", None)
+                key = problem.pop("_key", None)
+                if (error := failures.get(key)) is not None:
+                    problem["write_error"] = error
+                lock = locks_by_view.get(id(by_key[key].view)) if key in by_key else None
+                if lock is not None and (why := lock.reason(failures.get(key))):
+                    problem["lock"] = why
+            failed = write_failures(unverified)
+            problems += lock_problems
             report["remaining"] = {"count": len(remaining), "ids": [_label(use) for use in remaining[:max_ids]]}
-            if write_failures:
-                report["write_failures"] = write_failures[:max(max_ids, 20)]
-                report["summary"]["write_failures"] = len(write_failures)
             if problems:
                 report["verification_errors"] = problems[:max(max_ids, 20)]
-            if loud:
-                report["verification_error"] = loud
-            elif write_failures:
-                report["verification_error"] = (
-                    f"{len(write_failures)} edit(s) failed to write (see write_failures: each error, or why it was "
-                    f"not attempted); the other {report['verified']} change(s) were applied and verified. The edit "
-                    "is one undo step: call undo to revert it, or fix the cause and run replace_color again")
+            failed_text = (f"{len(failed)} edit(s) failed to write (see write_failures: each error, or why it was not "
+                           "attempted)." if failed else None)
+            if lock_message or failed or not group.closed:
+                report["verification_error"] = " ".join(filter(None, [
+                    lock_message, failed_text, f"{report['verified']} of {len(plan)} change(s) were verified.",
+                    group.undo_note()]))
             report["seconds"] = round(time.monotonic() - started, 2)
             return report
         finally:
