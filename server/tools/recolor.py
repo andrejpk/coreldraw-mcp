@@ -6,10 +6,17 @@ applied through ShapeRanges (thousands of shapes per COM call), text runs per ch
 and effect colors per object. Afterwards the scope is walked again: every change is read back, and anything
 that still matches is reported with the reason it could not change.
 
-Locked master layers (CorelDRAW's special Guides layer included) change only with include_locked_layers. Inside
-the command group each such layer is unlocked (``Layer.Editable``), edited and locked again; a layer that cannot
-be unlocked is written directly, which CorelDRAW's object model often allows on a locked layer. Objects neither
-way changes are reported per object with both reasons, and the layer's lock is read back afterwards.
+Locked master layers (CorelDRAW's special Guides layer included) change only with include_locked_layers, which
+also needs an explicit ``layers`` filter so a locked art layer is never swept in by accident. Inside the command
+group each such layer is unlocked (``Layer.Editable``), edited and locked again; a layer that cannot be unlocked is
+written directly, which CorelDRAW's object model often allows on a locked layer. The relock is always written (in
+a finally, whatever the unlock or the edit did) and read back with bounded retries; a layer that stays unlocked
+fails the call by name. Objects neither way changes are reported per object with both reasons.
+
+Every write is isolated: a COM error on one fountain stop, effect color, text range or ShapeRange batch (retried
+shape by shape) is recorded against that edit and the rest still run. Failed edits are listed in write_failures
+(with the error, or why they were not attempted) and fail the call; nothing is reported as a lock refusal unless
+it was attempted on a layer that could not be unlocked.
 """
 
 from __future__ import annotations
@@ -45,6 +52,8 @@ _BATCH = 2000
 _MAX_CHARACTERS = 4000
 _EFFECT_PROPERTIES = {6: ("FillColor", "OutlineColor", "FillColorTo"), 5: ("Color",)}
 _EFFECT_NAMES = {6: "contour", 5: "drop_shadow"}
+_RELOCK_ATTEMPTS = 3
+_RELOCK_PAUSE = 0.1  # seconds between relock attempts
 _EFFECTS_READ = ("array($item.Effects.Item({i}).Type, iif($item.Effects.Item({i}).Type = 6, array("
                  + ", ".join(inks._color(f"$item.Effects.Item({{i}}).Contour.{name}") for name in _EFFECT_PROPERTIES[6])
                  + "), iif($item.Effects.Item({i}).Type = 5, array("
@@ -296,7 +305,8 @@ class _Lock:
     ids: set = field(default_factory=set)  # StaticIDs with planned changes
     method: str | None = None  # unlocked | direct
     unlock_error: str | None = None
-    write_error: str | None = None
+    write_errors: int = 0  # edits on this layer whose write raised
+    write_error: str | None = None  # the first of them
     locked_after: bool | None = None
     relock_error: str | None = None
 
@@ -309,18 +319,18 @@ class _Lock:
         for name in ("unlock_error", "write_error", "relock_error"):
             if getattr(self, name):
                 record[name] = getattr(self, name)
+        if self.write_errors:
+            record["write_errors"] = self.write_errors
         record["locked_after"] = self.locked_after
         return record
 
-    def reason(self):
-        """Why an object on this layer did not change, or None when the failure is not the lock's."""
-        name = self.view.name
-        if self.method == "unlocked":
-            return f"on locked layer {name}: unlocked for the edit, but writing failed ({self.write_error})" \
-                if self.write_error else None
-        written = f"writing directly failed ({self.write_error})" if self.write_error \
-            else "writing directly did not change it"
-        return f"on locked layer {name}: it could not be unlocked ({self.unlock_error}) and {written}"
+    def reason(self, error):
+        """Why an object on this layer did not change when the lock is to blame (written directly because the
+        layer could not be unlocked), else None. ``error`` is that edit's own write error (None: it raised nothing)."""
+        if self.method != "direct":
+            return None
+        written = f"writing directly failed ({error})" if error else "writing directly did not change it"
+        return f"on locked layer {self.view.name}: it could not be unlocked ({self.unlock_error}) and {written}"
 
 
 def _locks(plan):
@@ -332,13 +342,16 @@ def _locks(plan):
             continue
         lock = found.get(id(view))
         if lock is None:
-            try:
-                special = bool(view.layer.IsSpecialLayer)
-            except Exception:
-                special = None
-            lock = found[id(view)] = _Lock(view, special)
+            lock = found[id(view)] = _Lock(view, _special(view))
         lock.ids.add(use.entry.shape_id)
     return list(found.values())
+
+
+def _special(view):
+    try:
+        return bool(view.layer.IsSpecialLayer)
+    except Exception:
+        return None
 
 
 def _error_text(exc):
@@ -360,102 +373,168 @@ def _unlock(lock):
 
 
 def _relock(lock):
-    """Lock the layer again (whatever the unlock attempt left) and read the lock back."""
+    """Lock the layer again and read the lock back. The restore write comes first and is unconditional (an unlock
+    whose read-back failed may still have taken); a failed write or read is retried up to _RELOCK_ATTEMPTS times.
+    locked_after is True only when a read confirms the lock; relock_error keeps every distinct error."""
     layer = lock.view.layer
-    try:
-        if bool(layer.Editable):
+    errors = []
+    for attempt in range(_RELOCK_ATTEMPTS):
+        if attempt:
+            time.sleep(_RELOCK_PAUSE)
+        try:
             layer.Editable = False
-        lock.locked_after = not bool(layer.Editable)
-    except Exception as exc:
-        lock.relock_error = _error_text(exc)
-        lock.locked_after = None
+        except Exception as exc:
+            errors.append(f"writing Editable=False: {_error_text(exc)}")
+        try:
+            editable = bool(layer.Editable)
+        except Exception as exc:
+            errors.append(f"reading Editable: {_error_text(exc)}")
+            lock.locked_after = None
+            continue
+        lock.locked_after = not editable
+        if lock.locked_after:
+            break
+        errors.append("Editable read back true")
+    if lock.locked_after is not True:
+        lock.relock_error = "; ".join(dict.fromkeys(errors))
 
 
 def _apply_all(doc, plan, locks):
     """Apply the plan inside the caller's command group: unlocked layers first, then each locked master layer
-    unlocked (or written directly), edited and locked again. A locked layer's write error is kept on its _Lock
-    (its objects are classified after the read-back); any other error propagates."""
+    unlocked (or written directly), edited and locked again (always, in a finally). Returns {use key: error} for
+    every edit whose write raised or that could not be attempted; the other edits still run."""
     locked = {id(lock.view) for lock in locks}
-    _apply(doc, [item for item in plan if id(item[0].view) not in locked])
+    failures = _apply(doc, [item for item in plan if id(item[0].view) not in locked])
     for lock in locks:
         items = [item for item in plan if item[0].view is lock.view]
         try:
             _unlock(lock)
-            _apply(doc, items)
-        except Exception as exc:
-            lock.write_error = _error_text(exc)
+            failed = _apply(doc, items)
+        except Exception as exc:  # not a write (those are isolated in _apply): nothing on the layer is trusted
+            failed = {use.key: f"not attempted: {_error_text(exc)}" for use, _ in items}
         finally:
             _relock(lock)
+        failures.update(failed)
+        if failed:
+            lock.write_errors = len(failed)
+            lock.write_error = next(iter(failed.values()))
+    return failures
 
 
-def _settle_locks(problems, locks):
+def _settle_locks(problems, locks, failures):
     """Split read-back problems: objects a lock kept from changing become refusals ({reason: [records]}); a lock
-    not restored becomes a problem."""
+    not restored becomes a problem (and the loud verification_error message naming the layers, or None)."""
     by_layer = {lock.view.name: lock for lock in locks}
     kept, refused = [], defaultdict(list)
     for problem in problems:
         lock = by_layer.get(problem.get("layer")) if problem.get("page") is None else None
-        reason = lock.reason() if lock is not None else None
+        reason = lock.reason(failures.get(problem.get("_key"))) if lock is not None else None
         if reason:
-            refused[reason].append({key: value for key, value in problem.items() if key not in ("expected", "actual")})
+            refused[reason].append({key: value for key, value in problem.items()
+                                    if key not in ("expected", "actual", "_key", "write_error")})
         else:
             kept.append(problem)
+    unlocked = []
     for lock in locks:
         if lock.locked_after is not True:
+            unlocked.append(lock.view.name)
             kept.append({"layer": lock.view.name, "part": "layer", "problem": "the layer's lock was not restored; "
                          "lock it with undo or in CorelDRAW", "expected": {"locked": True},
                          "actual": {"locked": lock.locked_after, **({"error": lock.relock_error}
                                                                    if lock.relock_error else {})}})
-    return kept, refused
+    message = None
+    if unlocked:
+        message = (f"Layer(s) {', '.join(unlocked)} could not be locked again after the edit (see locked_layers): "
+                   "they are still editable. Call undo once to revert the edit, then check the layer's lock in "
+                   "CorelDRAW (list_layers) before retrying")
+    return kept, refused, message
 
 
 def _apply(doc, plan):
-    """Apply [(use, resolved)] inside the caller's command group."""
-    bulk = defaultdict(list)  # (part, view id, new key) -> (view, resolved, [entries])
+    """Apply [(use, resolved)] inside the caller's command group. Every write is isolated: a COM error is recorded
+    against its edit (a failed ShapeRange batch is retried shape by shape) and the rest still run. Returns
+    {use key: error text} for edits that raised or could not be attempted."""
+    failures = {}
+    bulk = {}  # (part, view id, new key) -> (view, resolved, {shape ID: [uses]})
     text = defaultdict(list)
     for use, resolved in plan:
         if use.part in ("fill", "outline"):
-            group = bulk.setdefault((use.part, id(use.view), str(resolved.identity)), (use.view, resolved, []))
-            group[2].append(use.entry)
+            group = bulk.setdefault((use.part, id(use.view), str(resolved.identity)), (use.view, resolved, {}))
+            group[2].setdefault(use.entry.shape_id, []).append(use)
         elif use.part in ("text_fill", "text_outline"):
             text[(id(use.view), use.entry.shape_id)].append((use, resolved))
-        elif use.part == "fountain_stop":
-            shape = _com_shape(use.view, use.entry, use.entry.shape_id)
-            shape.Fill.Fountain.Colors.Item(use.where[0]).Color = resolved.color
-        elif use.part == "effect":
-            shape = _com_shape(use.view, use.entry, use.entry.shape_id)
-            effect = shape.Effects.Item(use.where[0])
-            holder = effect.Contour if effect.Type == 6 else effect.DropShadow
-            setattr(holder, use.where[1], resolved.color)
-    for (part, _, _), (view, resolved, entries) in bulk.items():
-        unique = list({entry.shape_id: entry for entry in entries}.values())
-        for start in range(0, len(unique), 20000):
-            rng = shape_range(view, unique[start:start + 20000])
-            if part == "fill":
-                if resolved.none:
-                    rng.ApplyNoFill()
-                else:
-                    rng.ApplyUniformFill(resolved.color)
-            elif resolved.none:
-                for index in range(1, rng.Count + 1):
-                    rng.Item(index).Outline.SetNoOutline()
-            else:
-                _outline_range(rng, -1.0, resolved.color)
+        elif use.part in ("fountain_stop", "effect"):
+            try:
+                _write_one(use, resolved)
+            except Exception as exc:
+                failures[use.key] = _error_text(exc)
+    for (part, _, _), (view, resolved, by_id) in bulk.items():
+        ids = list(by_id)
+        for start in range(0, len(ids), 20000):
+            batch = ids[start:start + 20000]
+            try:
+                _write_range(view, [by_id[i][0].entry for i in batch], part, resolved)
+                continue
+            except Exception:
+                pass  # one shape may be to blame: try each on its own
+            for shape_id in batch:
+                try:
+                    _write_range(view, [by_id[shape_id][0].entry], part, resolved)
+                except Exception as exc:
+                    for use in by_id[shape_id]:
+                        failures[use.key] = _error_text(exc)
     for items in text.values():
         use = items[0][0]
-        story = _com_shape(use.view, use.entry, use.entry.shape_id).Text.Story
+        try:
+            story = _com_shape(use.view, use.entry, use.entry.shape_id).Text.Story
+        except Exception as exc:
+            for use, _ in items:
+                failures[use.key] = f"not attempted: opening the text story failed ({_error_text(exc)})"
+            continue
         for use, resolved in items:
-            start, end = use.where
-            target = story.Range(start, end)
-            if use.part == "text_fill":
-                if resolved.none:
-                    target.Fill.ApplyNoFill()
-                else:
-                    target.Fill.ApplyUniformFill(resolved.color)
-            elif resolved.none:
-                target.Outline.SetNoOutline()
-            else:
-                target.Outline.Color = resolved.color
+            try:
+                _write_text(story, use, resolved)
+            except Exception as exc:
+                failures[use.key] = _error_text(exc)
+    return failures
+
+
+def _write_one(use, resolved):
+    shape = _com_shape(use.view, use.entry, use.entry.shape_id)
+    if use.part == "fountain_stop":
+        shape.Fill.Fountain.Colors.Item(use.where[0]).Color = resolved.color
+        return
+    effect = shape.Effects.Item(use.where[0])
+    holder = effect.Contour if effect.Type == 6 else effect.DropShadow
+    setattr(holder, use.where[1], resolved.color)
+
+
+def _write_range(view, entries, part, resolved):
+    rng = shape_range(view, entries)
+    if part == "fill":
+        if resolved.none:
+            rng.ApplyNoFill()
+        else:
+            rng.ApplyUniformFill(resolved.color)
+    elif resolved.none:
+        for index in range(1, rng.Count + 1):
+            rng.Item(index).Outline.SetNoOutline()
+    else:
+        _outline_range(rng, -1.0, resolved.color)
+
+
+def _write_text(story, use, resolved):
+    start, end = use.where
+    target = story.Range(start, end)
+    if use.part == "text_fill":
+        if resolved.none:
+            target.Fill.ApplyNoFill()
+        else:
+            target.Fill.ApplyUniformFill(resolved.color)
+    elif resolved.none:
+        target.Outline.SetNoOutline()
+    else:
+        target.Outline.Color = resolved.color
 
 
 def _verify(doc, pages, layers, parts, before, plan, matcher, unit):
@@ -475,7 +554,7 @@ def _verify(doc, pages, layers, parts, before, plan, matcher, unit):
         if use.part == "effect" and not candidates:
             actual = {"kind": "unreadable"}
         if not colorspec.same(actual, resolved.identity):
-            problems.append({**_label(use), "expected": resolved.identity, "actual": actual})
+            problems.append({**_label(use), "expected": resolved.identity, "actual": actual, "_key": use.key})
     for (page_index, shape_id), items in text_changes.items():
         use = items[0][0]
         # Characters read per character before the edit (mixed runs); None when the story had one fill/outline.
@@ -498,7 +577,7 @@ def _verify(doc, pages, layers, parts, before, plan, matcher, unit):
                     actual = state.get("color", state)
                 if not colorspec.same(actual, resolved.identity):
                     problems.append({**_label(change), "position": position, "expected": resolved.identity,
-                                     "actual": actual})
+                                     "actual": actual, "_key": change.key})
                     break
         if old_chars is not None:
             texts_ok = [c[0] for c in old_chars] == [c[0] for c in new_chars]
@@ -538,11 +617,14 @@ def replace_color(
     PANTONE prefix, case and punctuation, at any tint unless from_color gives one; a spot without a tint keeps
     each object's tint. CMYK/RGB match within tolerance. parts: fill, outline, text (per character run),
     fountain_stops, effects (contour and drop-shadow colors). Master layers change only with
-    include_master_layers; locked master layers (the special Guides layer too) also need include_locked_layers:
-    each is unlocked for the edit and locked again, or written directly if it cannot be unlocked (locked_layers
-    says which). dry_run=True lists what would change (per part, old and new color, up to max_ids IDs) and what
-    cannot change and why. dry_run=False applies it as one undo step, verifies every change and lists anything
-    that still matches (remaining).
+    include_master_layers; locked master layers (the special Guides layer too) also need include_locked_layers
+    and an explicit layers list naming them (e.g. ["Guides"]): each is unlocked for the edit and locked again, or
+    written directly if it cannot be unlocked (locked_layers says which); a layer left unlocked fails the call.
+    layers_matched lists every layer with matches and its flags (master, special, printable, locked): a page
+    layer can share a master layer's name, so check those flags in the dry run before applying.
+    dry_run=True lists what would change (per part, old and new color, up to max_ids IDs) and what cannot change
+    and why. dry_run=False applies it as one undo step, verifies every change and lists anything that still
+    matches (remaining); edits whose write failed are listed in write_failures and fail the call.
     """
     started = time.monotonic()
     wanted_parts = list(dict.fromkeys(parts)) if parts else list(_PARTS)
@@ -552,6 +634,10 @@ def replace_color(
         return ToolResult.fail("max_ids must be between 0 and 100000")
     if include_locked_layers and not include_master_layers:
         return ToolResult.fail("include_locked_layers applies to master layers: pass include_master_layers=true too")
+    if include_locked_layers and not layers:
+        return ToolResult.fail("include_locked_layers needs layers naming the locked layers to change (e.g. "
+                               "[\"Guides\"]), so a locked art layer is never recoloured by accident; dry-run first "
+                               "and check layers_matched")
     try:
         from_spec = colorspec.parse(from_color)
         to_spec = colorspec.parse(to_color)
@@ -624,6 +710,7 @@ def replace_color(
                 "not_changed": [{"reason": reason, "count": len(uses),
                                  "ids": [_label(use) for use in uses[:max_ids]]} for reason, uses in refused.items()],
             }
+            report["layers_matched"] = _layers_matched(matched, plan)
             locks = _locks(plan)
             if locks:
                 report["locked_layers"] = [lock.describe(True) for lock in locks]
@@ -632,22 +719,41 @@ def replace_color(
                 return report
             try:
                 with _command_group(doc, "MCP replace_color"):
-                    _apply_all(doc, plan, locks)
+                    failures = _apply_all(doc, plan, locks)
             except Exception as exc:
                 raise RuntimeError(f"{exc}. Some changes may have been applied: they form one undo step "
                                    "(call undo once), then inspect before retrying") from exc
             invalidate(actual_path)
             _, problems, remaining = _verify(doc, scope, layers, wanted_parts, before, plan, matcher, unit)
             report["verified"] = len(plan) - len(problems)
+            for problem in problems:
+                if (error := failures.get(problem.get("_key"))) is not None:
+                    problem["write_error"] = error
+            loud = None
             if locks:
                 report["locked_layers"] = [lock.describe(False) for lock in locks]
-                problems, kept_by_lock = _settle_locks(problems, locks)
+                problems, kept_by_lock, loud = _settle_locks(problems, locks, failures)
                 for reason, records in kept_by_lock.items():
                     report["not_changed"].append({"reason": reason, "count": len(records), "ids": records[:max_ids]})
                     report["summary"]["not_changed"] += len(records)
+            # Writes that raised and did not take (a lock refusal on a directly written layer is not_changed above).
+            write_failures = [{key: value for key, value in problem.items() if key not in ("_key", "expected")}
+                              for problem in problems if "write_error" in problem]
+            for problem in problems:
+                problem.pop("_key", None)
             report["remaining"] = {"count": len(remaining), "ids": [_label(use) for use in remaining[:max_ids]]}
+            if write_failures:
+                report["write_failures"] = write_failures[:max(max_ids, 20)]
+                report["summary"]["write_failures"] = len(write_failures)
             if problems:
                 report["verification_errors"] = problems[:max(max_ids, 20)]
+            if loud:
+                report["verification_error"] = loud
+            elif write_failures:
+                report["verification_error"] = (
+                    f"{len(write_failures)} edit(s) failed to write (see write_failures: each error, or why it was "
+                    f"not attempted); the other {report['verified']} change(s) were applied and verified. The edit "
+                    "is one undo step: call undo to revert it, or fix the cause and run replace_color again")
             report["seconds"] = round(time.monotonic() - started, 2)
             return report
         finally:
@@ -656,6 +762,26 @@ def replace_color(
 
     result = conn.read_call(run) if dry_run else conn.safe_call(run)
     return respond(result, document_path=document_path)
+
+
+def _layers_matched(matched, plan):
+    """Every layer with matching uses: where it is and its flags, so a dry run shows whether a name means a master
+    (special, non-printing) layer or an ordinary page layer of the same name."""
+    planned = defaultdict(int)
+    for use, _ in plan:
+        planned[id(use.view)] += 1
+    layers = {}
+    for use in matched:
+        view = use.view
+        record = layers.get(id(view))
+        if record is None:
+            record = layers[id(view)] = {
+                "layer": view.name, "page": None if view.master else use.page, "master": bool(view.master),
+                "special": _special(view) if view.master else False,
+                "printable": None if getattr(view, "printable", None) is None else bool(view.printable),
+                "locked": not view.editable, "matches": 0, "changes": planned[id(view)]}
+        record["matches"] += 1
+    return list(layers.values())
 
 
 def _effect_hint(use, scan, parts):
